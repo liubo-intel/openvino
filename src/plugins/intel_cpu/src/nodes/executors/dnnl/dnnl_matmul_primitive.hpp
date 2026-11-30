@@ -34,6 +34,9 @@ class DnnlMatMulPrimitive {
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
+        // Native fp8 path: the primitive src is fp8 (quantized by the executor), while the key's src desc is the
+        // node-level f32/bf16/f16 one, so it must be a part of the key.
+        bool dynQuant = false;
 
         [[nodiscard]] size_t hash() const;
         bool operator==(const Key& rhs) const;
@@ -69,6 +72,16 @@ public:
     }
 
     static bool useWeightsDecompressionImpl(ov::element::Type inputType, ov::element::Type weightsType);
+
+    // FC semantic with a non-zero dynamic quantization group size: native f8 x f8 matmul, the executor quantizes
+    // the src to dynQuantSrcPrecision() with one f32 scale per (row, K group).
+    static bool useDynamicQuantization(const MatMulAttrs& attrs) {
+        return attrs.fcSemantic && attrs.dynamicQuantizationGroupSize != 0;
+    }
+
+    static ov::element::Type dynQuantSrcPrecision() {
+        return ov::element::f8e4m3;
+    }
 
     static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
                                                             const MemoryArgs& memory,

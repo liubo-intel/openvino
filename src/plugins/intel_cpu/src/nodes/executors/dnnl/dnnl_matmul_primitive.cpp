@@ -72,6 +72,7 @@ size_t DnnlMatMulPrimitive::Key::hash() const {
     seed = hash_combine(seed, transposeA);
     seed = hash_combine(seed, transposeB);
     seed = hash_combine(seed, fcSemantic);
+    seed = hash_combine(seed, dynQuant);
 
     return seed;
 }
@@ -93,7 +94,7 @@ bool DnnlMatMulPrimitive::Key::operator==(const Key& rhs) const {
     }
 
     result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType && fcSemantic == rhs.fcSemantic &&
-             transposeA == rhs.transposeA && transposeB == rhs.transposeB;
+             transposeA == rhs.transposeA && transposeB == rhs.transposeB && dynQuant == rhs.dynQuant;
 
     return result;
 }
@@ -133,7 +134,8 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
                       shapeAgnosticData->m_implType,
                       attrs.transposeA,
                       attrs.transposeB,
-                      attrs.fcSemantic};
+                      attrs.fcSemantic,
+                      shapeAgnosticData->m_dynQuantGroupSize != 0};
 
     const auto defaultImplType = shapeAgnosticData->m_implType;
 
@@ -246,6 +248,17 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
     if (useWeightsDecompression) {
         primAttrs.attr.set_fpmath_mode(fpmath_mode::any, true);
     }
+
+    if (DnnlMatMulPrimitive::useDynamicQuantization(attrs)) {
+        // Native fp8 matmul: symmetric src scales per (row, K group). The mask covers every src dim (including a
+        // batch dim of 3D activations, which gets its own scales), the groups only split K. The scales memory is
+        // bound by the executor (DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC).
+        const auto srcRank =
+            std::max({srcDesc->getShape().getRank(), weiDesc->getShape().getRank(), dstDesc->getShape().getRank()});
+        const int srcScaleMask = (1 << srcRank) - 1;
+        const auto groupSize = static_cast<dnnl::memory::dim>(attrs.dynamicQuantizationGroupSize);
+        primAttrs.attr.set_scales(DNNL_ARG_SRC, srcScaleMask, {1, groupSize}, dnnl::memory::data_type::f32);
+    }
     // by default fp16 matmul ACL kernels accumulate into fp32
     // the default behaviour is changed by using f16 accumulator to improve performance
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -264,7 +277,8 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
                                                                  const dnnl::memory::desc& outputDesc,
                                                                  const dnnl::primitive_attr& attr,
                                                                  const dnnl::engine& engine,
-                                                                 const bool useWeightsDecompression) {
+                                                                 const bool useWeightsDecompression,
+                                                                 const bool dynQuant) {
     auto weiDims = weightDesc.get_dims();
     std::swap(weiDims[weiDims.size() - 1], weiDims[weiDims.size() - 2]);
 
@@ -275,13 +289,22 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
     const auto outDims = normalizeToRank(outputDesc.get_dims(), maxRank);
     weiDims = normalizeToRank(weiDims, maxRank);
 
-    const dnnl::memory::desc inputsDesc = inputDesc.reshape(inpDims);
+    const dnnl::memory::desc reshapedInputDesc = inputDesc.reshape(inpDims);
+    // Native fp8 matmul: the executor quantizes the src, only the data type of the src desc changes.
+    const dnnl::memory::desc inputsDesc =
+        dynQuant
+            ? dnnl::memory::desc(reshapedInputDesc.get_dims(),
+                                 DnnlExtensionUtils::ElementTypeToDataType(DnnlMatMulPrimitive::dynQuantSrcPrecision()),
+                                 reshapedInputDesc.get_strides())
+            : reshapedInputDesc;
     const dnnl::memory::desc outputsDesc = outputDesc.reshape(outDims);
     auto newBiasDesc = !biasDesc.is_zero() ? biasDesc.reshape(biaDims) : biasDesc;
 
     auto idt = inputDesc.get_data_type();
     auto wdt = idt;
-    if (useWeightsDecompression) {
+    // fp8 src (static fp8 quantization): f8 x f8 with weights of either fp8 type
+    const bool fp8Src = any_of(idt, dnnl::memory::data_type::f8_e4m3, dnnl::memory::data_type::f8_e5m2);
+    if (useWeightsDecompression || dynQuant || fp8Src) {
         wdt = weightDesc.get_data_type();
     } else if (any_of(idt, dnnl::memory::data_type::u8, dnnl::memory::data_type::s8)) {
         wdt = memory::data_type::s8;
@@ -339,7 +362,8 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
                                           const bool transposeB,
                                           [[maybe_unused]] const bool useSparseWeights,
                                           const bool useWeightsDecompression,
-                                          const bool fcSemantic) {
+                                          const bool fcSemantic,
+                                          const bool dynQuant = false) {
     auto createDescriptor = [&]() {
         return fcSemantic ? createDescriptorInternalAsFc(inputDesc,
                                                          weightDesc,
@@ -347,7 +371,8 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
                                                          outputDesc,
                                                          attr,
                                                          engine,
-                                                         useWeightsDecompression)
+                                                         useWeightsDecompression,
+                                                         dynQuant)
                           : createDescriptorInternal(inputDesc,
                                                      weightDesc,
                                                      biasDesc,
@@ -548,7 +573,15 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
     auto dstDesc = memory.at(ARG_DST)->getDescPtr();
     const auto& biasDesc = memory.at(ARG_BIAS)->getDescPtr();
 
-    const auto useWeightsDecompression = useWeightsDecompressionImpl(srcDesc->getPrecision(), weiDesc->getPrecision());
+    const bool dynQuant = useDynamicQuantization(attrs);
+    if (dynQuant) {
+        OPENVINO_ASSERT(any_of(weiDesc->getPrecision(), f8e4m3, f8e5m2),
+                        "DnnlMatMulPrimitive: dynamic quantization is implemented for fp8 weights only");
+    }
+    // bf16/f16 x fp8 is weights decompression only without dynamic quantization, the native fp8 matmul must not
+    // get fpmath_mode::any
+    const auto useWeightsDecompression =
+        !dynQuant && useWeightsDecompressionImpl(srcDesc->getPrecision(), weiDesc->getPrecision());
     const auto postOpData =
         createPrimitiveAttrs(attrs, memory, context, useWeightsDecompression, attrs.weightsNonTransposed);
 
@@ -597,7 +630,8 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
                                               attrs.transposeB,
                                               false,
                                               useWeightsDecompression,
-                                              attrs.fcSemantic);
+                                              attrs.fcSemantic,
+                                              dynQuant);
 
     if (attrs.constantWeights && cacheWeights) {
         const auto weightsDesc = DnnlExtensionUtils::makeDescriptor(primDesc.weights_desc());
@@ -613,7 +647,9 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
 
     const auto defaultImpType = parse_impl_name(primDesc.impl_info_str());
 
-    return std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
+    return std::make_shared<DnnlShapeAgnosticData>(postOpData,
+                                                   defaultImpType,
+                                                   dynQuant ? attrs.dynamicQuantizationGroupSize : 0);
 }
 
 static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc) {
@@ -632,19 +668,21 @@ DnnlMatMulPrimitive::DnnlMatMulPrimitive(const Key& key,
                                          const std::vector<impl_desc_type>& implPriorities,
                                          const impl_desc_type defaultImplType)
     : m_stream(make_stream(engine, threadPool)),
-      m_primDesc(createPrimitiveDesc(key.src->getDnnlDesc(),
-                                     key.wei->getDnnlDesc(),
-                                     key.bias->getDnnlDesc(),
-                                     key.dst->getDnnlDesc(),
-                                     key.attr,
-                                     engine,
-                                     implPriorities,
-                                     defaultImplType,
-                                     key.transposeA,
-                                     key.transposeB,
-                                     false,
-                                     useWeightsDecompressionImpl(key.src->getPrecision(), key.wei->getPrecision()),
-                                     key.fcSemantic)),
+      m_primDesc(createPrimitiveDesc(
+          key.src->getDnnlDesc(),
+          key.wei->getDnnlDesc(),
+          key.bias->getDnnlDesc(),
+          key.dst->getDnnlDesc(),
+          key.attr,
+          engine,
+          implPriorities,
+          defaultImplType,
+          key.transposeA,
+          key.transposeB,
+          false,
+          !key.dynQuant && useWeightsDecompressionImpl(key.src->getPrecision(), key.wei->getPrecision()),
+          key.fcSemantic,
+          key.dynQuant)),
       m_implType(implTypeFromPrimDesc(m_primDesc)),
       m_srcDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.src_desc())),
       m_weiDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.weights_desc())),
