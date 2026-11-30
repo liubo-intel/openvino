@@ -316,6 +316,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/inverse.hpp
     ${CPU_SRC_DIR}/nodes/istft.cpp
     ${CPU_SRC_DIR}/nodes/istft.h
+    ${CPU_SRC_DIR}/nodes/kernels/dynamic_quant/quant_fp8.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/dynamic_quant/quant_fp8.hpp
     ${CPU_SRC_DIR}/nodes/kernels/jit_eltwise_common.cpp
     ${CPU_SRC_DIR}/nodes/kernels/jit_eltwise_common.hpp
     ${CPU_SRC_DIR}/nodes/kernels/kai/kleidi_kernel.hpp
@@ -646,6 +648,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fc_bias_fusion.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fc_bias_fusion.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fp8_activation_quant_fc.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fp8_activation_quant_fc.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/insert_convert_after_extension.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/move_readvalue_inputs_to_subgraph.cpp
@@ -856,6 +860,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_kernel_base.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/jit_quant_fp8_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/jit_quant_fp8_kernel.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/mlp_kernel.cpp

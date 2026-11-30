@@ -162,15 +162,22 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
 
         const auto weightsPrecision = op->get_input_element_type(WEIGHTS);
         if (any_of(weightsPrecision, ov::element::f8e4m3, ov::element::f8e5m2)) {
-            // No f32 x fp8 kernel, so the constant is folded unless the activations end up bf16/f16.
-            // f32 counts as bf16 under the bf16 hint (enforced later) unless the node is excluded from it.
+            // Native f8 x f8 matmul: the activations (f32 / bf16 / f16) are quantized to fp8 at runtime
+            // (fullyconnected_dnnl_matmul_fp8), so any of them keeps the weights compressed.
+            const bool fp8Native = hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0;
+            // Weights decompression: no f32 x fp8 kernel, so the constant is folded unless the activations end
+            // up bf16/f16. f32 counts as bf16 under the bf16 hint (enforced later) unless the node is excluded
+            // from it.
             auto activationPrecision = op->get_input_element_type(DATA);
             if (activationPrecision == ov::element::f32 && config.inferencePrecision == ov::element::bf16 &&
                 !ov::is_conversion_disabled(op, ov::element::f16) &&
                 !ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16)) {
                 activationPrecision = ov::element::bf16;
             }
-            if (!hasFp8WeightsDecompressionSupport(activationPrecision)) {
+            if (!fp8Native && !hasFp8WeightsDecompressionSupport(activationPrecision)) {
+                return false;
+            }
+            if (fp8Native && !any_of(activationPrecision, ov::element::f32, ov::element::bf16, ov::element::f16)) {
                 return false;
             }
             // Grouped scales over IC are rejected by oneDNN for fp8 weights

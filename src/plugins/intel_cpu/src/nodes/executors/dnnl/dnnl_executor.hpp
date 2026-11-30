@@ -7,19 +7,28 @@
 #include <oneapi/dnnl/dnnl_common_types.h>
 #include <oneapi/dnnl/dnnl_types.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "cpu_memory.h"
+#include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
+#include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
 #include "nodes/executors/dnnl/dnnl_utils.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "nodes/kernels/dynamic_quant/quant_fp8.hpp"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/except.hpp"
 #include "utils/debug_capabilities.h"
+#include "utils/general_utils.h"
 
 namespace ov::intel_cpu {
 
@@ -36,7 +45,8 @@ public:
           m_context(std::move(context)),
           m_shapeAgnosticData(Primitive::createShapeAgnosticData(m_attrs, memory, m_context, cacheWeights)),
           m_primArgs(m_shapeAgnosticData->m_primAttrs.dnnlArgs),
-          m_fc3Das2D(fc3Das2D) {}
+          m_fc3Das2D(fc3Das2D),
+          m_dynQuantGroupSize(dynQuantGroupSize(*m_shapeAgnosticData)) {}
     bool update(const MemoryArgs& memory) override {
         const auto primitive = createPrimitive(memory, m_attrs);
         if (!primitive) {
@@ -48,7 +58,9 @@ public:
     }
 
     void execute(const MemoryArgs& memory) override {
-        if (resetSrcMemoryDataHandle) {
+        if (m_dynQuantGroupSize != 0) {
+            quantizeSrc(memory);
+        } else if (resetSrcMemoryDataHandle) {
             m_primArgs[DNNL_ARG_SRC].set_data_handle(memory.at(ARG_SRC)->getData());
         }
         if (resetDstMemoryDataHandle) {
@@ -59,10 +71,12 @@ public:
     }
 
     void execute() override {
+        OPENVINO_ASSERT(m_dynQuantGroupSize == 0, "DnnlExecutor: dynamic quantization requires execute(memory)");
         m_primitive->execute(m_primArgs);
     }
 
     void execute() const override {
+        OPENVINO_ASSERT(m_dynQuantGroupSize == 0, "DnnlExecutor: dynamic quantization requires execute(memory)");
         m_primitive->execute(m_primArgs);
     }
 
@@ -79,9 +93,14 @@ public:
         if (curNumaNode == numaNodeID) {
             return;
         }
-        const auto newPrimMemDesc = m_primitive->scratchPadDesc();
-        m_scratchPadMemory = m_context->getScratchPad()->createScratchPadMem(newPrimMemDesc);
-        m_primArgs[DNNL_ARG_SCRATCHPAD] = m_scratchPadMemory->getPrimitive();
+        if (m_dynQuantGroupSize != 0) {
+            // the qsrc / src scales / scratchpad views share one block, so it is re-created as a whole
+            updateDynQuantScratch(m_primitive->scratchPadDesc()->getCurrentMemSize());
+        } else {
+            const auto newPrimMemDesc = m_primitive->scratchPadDesc();
+            m_scratchPadMemory = m_context->getScratchPad()->createScratchPadMem(newPrimMemDesc);
+            m_primArgs[DNNL_ARG_SCRATCHPAD] = m_scratchPadMemory->getPrimitive();
+        }
 
         if (auto it = m_primArgs.find(DNNL_ARG_WEIGHTS); it != m_primArgs.end()) {
             if (!mbind_move(it->second, numaNodeID)) {
@@ -98,6 +117,102 @@ public:
     }
 
 private:
+    template <typename T, typename = void>
+    struct HasDynQuant : std::false_type {};
+    template <typename T>
+    struct HasDynQuant<T, std::void_t<decltype(std::declval<T>().m_dynQuantGroupSize)>> : std::true_type {};
+
+    static uint64_t dynQuantGroupSize(const ShapeAgnosticData& data) {
+        if constexpr (HasDynQuant<ShapeAgnosticData>::value) {
+            return data.m_dynQuantGroupSize;
+        } else {
+            return 0;
+        }
+    }
+
+    // Native fp8 matmul: the primitive src is fp8 and has src scales. Both, and the primitive scratchpad, are
+    // views of one scratch block (qsrc | src scales | scratchpad) owned by the shared scratchpad, re-computed
+    // on every update() since the block may be re-allocated.
+    void updateDynQuantSrcMemory(const PrimitivePtr& newPrimitive, const MemoryArgs& memory) {
+        const auto& srcMemory = memory.at(ARG_SRC);
+        const auto& srcDims = srcMemory->getShape().getStaticDims();
+        m_dynQuantK = srcDims.back();
+        m_dynQuantM = 1;
+        for (size_t i = 0; i + 1 < srcDims.size(); i++) {
+            m_dynQuantM *= srcDims[i];
+        }
+        OPENVINO_ASSERT(m_dynQuantK % m_dynQuantGroupSize == 0,
+                        "DnnlExecutor: K (",
+                        m_dynQuantK,
+                        ") is not a multiple of the dynamic quantization group size (",
+                        m_dynQuantGroupSize,
+                        ")");
+
+        const auto srcPrecision = srcMemory->getPrecision();
+        if (!m_fp8Quantizer || m_fp8Quantizer->srcPrecision() != srcPrecision) {
+            const auto qsrcPrecision =
+                DnnlExtensionUtils::DataTypeToElementType(newPrimitive->srcDesc()->getDnnlDesc().get_data_type());
+            m_fp8Quantizer.emplace(srcPrecision, qsrcPrecision, m_dynQuantGroupSize);
+        }
+
+        // the src desc of the primitive is already fp8 and normalized to the rank of the problem
+        m_qsrcDnnlDesc = newPrimitive->srcDesc()->getDnnlDesc();
+        auto scaleDims = m_qsrcDnnlDesc.get_dims();
+        scaleDims.back() /= static_cast<dnnl::memory::dim>(m_dynQuantGroupSize);
+        m_srcScaleDnnlDesc = dnnl::memory::desc(scaleDims,
+                                                dnnl::memory::data_type::f32,
+                                                DnnlExtensionUtils::GetPlainFormatByRank(scaleDims.size()));
+
+        updateDynQuantScratch(newPrimitive->scratchPadDesc()->getCurrentMemSize());
+    }
+
+    static size_t alignedSize(size_t size) {
+        constexpr size_t alignment = 64;
+        return (size + alignment - 1) / alignment * alignment;
+    }
+
+    void updateDynQuantScratch(size_t mmScratchSize) {
+        m_qsrcSize = alignedSize(m_qsrcDnnlDesc.get_size());
+        m_srcScaleSize = alignedSize(m_srcScaleDnnlDesc.get_size());
+        const size_t total = m_qsrcSize + m_srcScaleSize + alignedSize(mmScratchSize);
+
+        const auto combinedDesc = std::make_shared<DnnlBlockedMemoryDesc>(ov::element::u8, Shape({total}));
+        m_scratchPadMemory = m_context->getScratchPad()->createScratchPadMem(combinedDesc);
+
+        const auto& engine = m_context->getEngine();
+        m_qsrcMem = dnnl::memory(m_qsrcDnnlDesc, engine, DNNL_MEMORY_NONE);
+        m_srcScaleMem = dnnl::memory(m_srcScaleDnnlDesc, engine, DNNL_MEMORY_NONE);
+        m_mmScratchMem = dnnl::memory(dnnl::memory::desc({static_cast<dnnl::memory::dim>(mmScratchSize)},
+                                                         dnnl::memory::data_type::u8,
+                                                         dnnl::memory::format_tag::a),
+                                      engine,
+                                      DNNL_MEMORY_NONE);
+        refreshDynQuantScratchHandles();
+
+        m_primArgs[DNNL_ARG_SRC] = m_qsrcMem;
+        m_primArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC] = m_srcScaleMem;
+        m_primArgs[DNNL_ARG_SCRATCHPAD] = m_mmScratchMem;
+    }
+
+    // The scratch block is shared by all the nodes of a stream and grows when a node needs more, which may happen
+    // between the update() of this node and its execution, so the views are re-pointed right before every use.
+    void refreshDynQuantScratchHandles() {
+        auto* base = static_cast<uint8_t*>(m_scratchPadMemory->getData());
+        m_qsrcMem.set_data_handle(base);
+        m_srcScaleMem.set_data_handle(base + m_qsrcSize);
+        m_mmScratchMem.set_data_handle(base + m_qsrcSize + m_srcScaleSize);
+    }
+
+    void quantizeSrc(const MemoryArgs& memory) {
+        refreshDynQuantScratchHandles();
+        m_fp8Quantizer->quantize(memory.at(ARG_SRC)->getData(),
+                                 static_cast<uint8_t*>(m_qsrcMem.get_data_handle()),
+                                 static_cast<float*>(m_srcScaleMem.get_data_handle()),
+                                 m_dynQuantM,
+                                 m_dynQuantK,
+                                 m_context->getCpuParallel());
+    }
+
     void updateSrcMemory(const DnnlMemoryDescPtr& memDesc, const PrimitivePtr primitive, const MemoryPtr& memory) {
         const auto& primMemDesc = primitive->srcDesc();
         if (memDesc->isCompatible(*primMemDesc)) {
@@ -183,7 +298,14 @@ private:
         const auto& weiDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
         const auto& dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
 
-        if (m_fc3Das2D) {
+        if (m_dynQuantGroupSize != 0) {
+            updateDynQuantSrcMemory(newPrimitive, memory);
+            if (m_fc3Das2D) {
+                updateDstMemory(dstDesc, newPrimitive, memory.at(ARG_DST));
+            } else {
+                m_primArgs[DNNL_ARG_DST] = memory.at(ARG_DST)->getPrimitive();
+            }
+        } else if (m_fc3Das2D) {
             updateSrcMemory(srcDesc, newPrimitive, memory.at(ARG_SRC));
             updateDstMemory(dstDesc, newPrimitive, memory.at(ARG_DST));
         } else {
@@ -194,7 +316,10 @@ private:
         updateWeightsMemory(weiDesc, currentPrimitive, newPrimitive, memory.at(ARG_WEI));
         updateBiasMemory(memory.at(ARG_BIAS));
         updatePostOpsMemory(memory);
-        updateScratchPadMem(currentPrimitive, newPrimitive);
+        if (m_dynQuantGroupSize == 0) {
+            // with dynamic quantization the scratchpad is a part of the block set by updateDynQuantSrcMemory()
+            updateScratchPadMem(currentPrimitive, newPrimitive);
+        }
     }
 
     PrimitivePtr createPrimitive(const MemoryArgs& memory, const Attrs& attrs) {
@@ -211,6 +336,19 @@ private:
     PrimitivePtr m_primitive;
     int curNumaNode = -1;
     bool m_fc3Das2D = false;
+
+    // native fp8 matmul (DnnlMatMulPrimitive with dynamic quantization), inert when m_dynQuantGroupSize == 0
+    uint64_t m_dynQuantGroupSize = 0;
+    size_t m_dynQuantM = 0;
+    size_t m_dynQuantK = 0;
+    size_t m_qsrcSize = 0;
+    size_t m_srcScaleSize = 0;
+    dnnl::memory::desc m_qsrcDnnlDesc;
+    dnnl::memory::desc m_srcScaleDnnlDesc;
+    dnnl::memory m_qsrcMem;
+    dnnl::memory m_srcScaleMem;
+    dnnl::memory m_mmScratchMem;
+    std::optional<Fp8SrcQuantizer> m_fp8Quantizer;
 };
 
 }  // namespace ov::intel_cpu

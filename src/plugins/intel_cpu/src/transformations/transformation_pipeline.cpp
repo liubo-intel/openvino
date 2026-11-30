@@ -1167,6 +1167,11 @@ void Transformations::PostLpt() {
                                  ov::pass::ActivationsScaling,
                                  config.activationsScaleFactor,
                                  config.inferencePrecision);
+        // The LPT run inside ActivationsScaling (f16 precisions) would decompose FakeConvert, and FuseConvert then
+        // folds the Convert(f8 -> f16) into the scale Multiply, leaving an Eltwise with an f8 input that the x64
+        // eltwise JIT can't load ("unsupported src_prc: f8e4m3", e.g. NNCF fp8 W8A8 LLMs with
+        // ACTIVATIONS_SCALE_FACTOR). Keep FakeConvert here; FakeConvertDecomposition in postSnippets handles it.
+        CPU_DISABLE_PASS_COMMON(postLPTPassManager, ov::pass::FakeConvertDecomposition);
     }
     CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DecomposeRMSNorm);
     CPU_SET_CALLBACK_COMMON(

@@ -14,6 +14,7 @@
 #include "common/pass/convert_to_power_static.hpp"
 #include "common/pass/convert_to_swish_cpu.hpp"
 #include "common/pass/fc_bias_fusion.hpp"
+#include "common/pass/fp8_activation_quant_fc.hpp"
 #include "common/pass/move_readvalue_inputs_to_subgraph.hpp"
 #include "common/pass/rnn_sequences_optimization.hpp"
 #include "config.h"
@@ -37,6 +38,7 @@
 #include "transformations/op_conversions/convert_fc_to_quantized_legacy.hpp"
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
+#include "utils/precision_support.h"
 
 namespace ov::intel_cpu {
 
@@ -91,6 +93,16 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
         });
 
     CPU_REGISTER_PASS_X64(manager, pass::ConvertFCToFCQuantizedLegacy);
+#if defined(OPENVINO_ARCH_X86_64)
+    // Native f8 x f8 FC: a static fp8 activation quantization of the model (decomposed FakeConvert) feeds the FC
+    // directly by default. An explicit dynamic quantization group size (property or rt_info) selects the runtime
+    // per-token quantization instead and drops the static one. Must run before ConvertToPowerStatic.
+    if (hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0) {
+        const bool useStaticScale =
+            !config.fcDynamicQuantizationGroupSizeSetExplicitly && !config.fcDynamicQuantizationGroupSizeFromRtInfo;
+        CPU_REGISTER_PASS_X64(manager, Fp8ActivationQuantizationFC, useStaticScale);
+    }
+#endif
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::MoveFCReshapeToWeights<ov::op::internal::FullyConnected>);
     CPU_REGISTER_PASS_COMMON(manager, AlignMatMulInputRanks);
     CPU_REGISTER_PASS_COMMON(manager, ConvertTileToSeqTiles);
