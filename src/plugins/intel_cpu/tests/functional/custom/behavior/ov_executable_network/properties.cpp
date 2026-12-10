@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/subgraph_builders/matmul_bias.hpp"
 #include "internal_properties.hpp"
@@ -574,6 +576,27 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuModelDistributionPolicyTensorParallel) {
     OV_ASSERT_NO_THROW(enable_tensor_parallel = compiledModel.get_property(ov::intel_cpu::enable_tensor_parallel));
     ASSERT_EQ(model_distribution_policy_value, setModels);
     ASSERT_EQ(enable_tensor_parallel, true);
+
+    std::vector<std::string> ranks;
+    OV_ASSERT_NO_THROW(ranks = compiledModel.get_property(ov::intel_cpu::tensor_parallel_ranks));
+    ASSERT_FALSE(ranks.empty());
+    // queried explicitly only, not dumped by tools iterating supported_properties
+    const auto supported = compiledModel.get_property(ov::supported_properties);
+    ASSERT_EQ(std::find(supported.begin(), supported.end(), ov::intel_cpu::tensor_parallel_ranks.name()),
+              supported.end());
+    for (size_t i = 0; i < ranks.size(); i++) {
+        ASSERT_EQ(ranks[i].rfind("rank" + std::to_string(i) + ":socket", 0), 0u) << ranks[i];
+    }
+}
+
+TEST_F(OVClassConfigTestCPU, smoke_CpuTensorParallelRanksEmptyWithoutTensorParallel) {
+    ov::Core core;
+    std::shared_ptr<ov::Model> model = ov::test::utils::make_matmul_bias();
+    ov::CompiledModel compiledModel = core.compile_model(model, deviceName, ov::num_streams(1));
+
+    std::vector<std::string> ranks;
+    OV_ASSERT_NO_THROW(ranks = compiledModel.get_property(ov::intel_cpu::tensor_parallel_ranks));
+    ASSERT_TRUE(ranks.empty());
 }
 
 }  // namespace

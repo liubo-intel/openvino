@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "internal_properties.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/matmul.hpp"
@@ -18,6 +19,8 @@
 
 namespace ov {
 namespace test {
+
+enum class MLPThreadsMode { DEFAULT, SINGLE_THREAD, TENSOR_PARALLEL };
 
 struct LLMMLPFusionParams {
     ov::test::InputShape inputShape;
@@ -32,6 +35,7 @@ struct LLMMLPFusionParams {
     ov::element::Type split_lengths_type = ov::element::i32;
     bool use_positive_split_axis = false;  // rank - 1 instead of -1
     bool use_unequal_split = false;        // {up_size, 1} halves: must not fuse
+    MLPThreadsMode threads_mode = MLPThreadsMode::DEFAULT;
 };
 
 class LLMMLPFusionTest : public testing::WithParamInterface<LLMMLPFusionParams>, public ov::test::SubgraphBaseTest {
@@ -55,6 +59,7 @@ public:
             result << "use_positive_split_axis=" << obj.param.use_positive_split_axis << "_";
             result << "use_unequal_split=" << obj.param.use_unequal_split << "_";
         }
+        result << "threads_mode=" << static_cast<int>(obj.param.threads_mode) << "_";
         result << obj.index;
         return result.str();
     }
@@ -66,6 +71,15 @@ protected:
         auto& param = this->GetParam();
 
         configuration[ov::hint::inference_precision.name()] = "bf16";
+        if (param.threads_mode == MLPThreadsMode::SINGLE_THREAD) {
+            configuration[ov::inference_num_threads.name()] = "1";
+        } else if (param.threads_mode == MLPThreadsMode::TENSOR_PARALLEL) {
+            // test mode of tensor parallel: two sub-streams even on a single NUMA node
+            configuration[ov::hint::model_distribution_policy.name()] = "TENSOR_PARALLEL";
+            configuration[ov::intel_cpu::enable_tensor_parallel.name()] = "YES";
+            configuration[ov::num_streams.name()] = "1";
+            configuration[ov::inference_num_threads.name()] = "2";
+        }
 
         init_input_shapes({param.inputShape});
 
@@ -189,6 +203,8 @@ protected:
 
         if (GetParam().use_unequal_split) {
             ASSERT_EQ(fused_node_found, 0) << "Unequal gate/up halves must not fuse";
+        } else if (GetParam().threads_mode == MLPThreadsMode::TENSOR_PARALLEL) {
+            ASSERT_EQ(fused_node_found, 0) << "LLMMLP is not tensor parallel aware and must not fuse";
         } else {
             // Both normal and swapped cases should fuse successfully
             ASSERT_EQ(fused_node_found, 1)
@@ -211,6 +227,11 @@ static ov::test::InputShape ishape{ov::PartialShape{-1, -1, 4096 / 4},
 // Rank-2 [tokens, hidden] activations, as produced by vLLM
 static ov::test::InputShape ishape_2d{ov::PartialShape{-1, 4096 / 4},
                                       {ov::Shape{8, 4096 / 4}, ov::Shape{185, 4096 / 4}}};
+
+LLMMLPFusionParams with_threads_mode(LLMMLPFusionParams params, MLPThreadsMode mode) {
+    params.threads_mode = mode;
+    return params;
+}
 
 const std::vector<LLMMLPFusionParams> mlp_params = {
     // Standard separate weights cases (should all fuse successfully)
@@ -237,6 +258,12 @@ const std::vector<LLMMLPFusionParams> mlp_params = {
     // Negative: unequal split halves must not fuse
     {ishape, 4096 / 4, 11008 / 4, "Swish", false, false, true, ov::element::f16, ov::element::i32, false, true},
     {ishape_2d, 4096 / 4, 11008 / 4, "Swish", false, false, true, ov::element::bf16, ov::element::i64, true, true},
+
+    // A single thread must still work: the K-split down projection needs at least two works
+    with_threads_mode({ishape, 4096 / 4, 11008 / 4, "Swish", false, false}, MLPThreadsMode::SINGLE_THREAD),
+    with_threads_mode({ishape, 4096 / 4, 11008 / 4, "Swish", true, false}, MLPThreadsMode::SINGLE_THREAD),
+    // Tensor parallel keeps plain FCs so they can be split per rank
+    with_threads_mode({ishape, 4096 / 4, 11008 / 4, "Swish", false, false}, MLPThreadsMode::TENSOR_PARALLEL),
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_LLMMLPFusion,

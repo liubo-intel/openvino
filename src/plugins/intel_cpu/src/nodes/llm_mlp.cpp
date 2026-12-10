@@ -54,6 +54,11 @@ namespace ov::intel_cpu::node {
 
 #if defined(OPENVINO_ARCH_X86_64)
 
+// K-split pairs need at least 2 works; extra works run serially when fewer threads are available.
+static int get_works_num() {
+    return std::max(parallel_get_max_threads(), 2);
+}
+
 template <typename T>
 class LinearKsplit2 {
 public:
@@ -78,7 +83,7 @@ public:
 
         OPENVINO_ASSERT((N % REG_BLK_N_SIZE) == 0);
         OPENVINO_ASSERT((K % reg_blk_K_size) == 0);
-        m_threads_num = parallel_get_max_threads();
+        m_threads_num = get_works_num();
         auto num_blk_N = N / REG_BLK_N_SIZE;
         works.resize(m_threads_num);
 
@@ -235,7 +240,7 @@ public:
         // in unit of 32
         OPENVINO_ASSERT((N % REG_BLK_N_SIZE) == 0);
         OPENVINO_ASSERT((K % reg_blk_K_size) == 0);
-        m_threads_num = parallel_get_max_threads();
+        m_threads_num = get_works_num();
         auto num_blk_N = N / REG_BLK_N_SIZE;
         works.resize(m_threads_num);
 
@@ -433,7 +438,8 @@ struct LLMMLP::Executor : public LLMMLP::ExecutorBase {
                 m_actUp.resize<T>({static_cast<size_t>(M), static_cast<size_t>(m_N)}, reinterpret_cast<T*>(ptr));
             });
 
-            m_threads_num = parallel_get_max_threads();
+            m_threads_num = gate_up.works.size();
+            OPENVINO_ASSERT(down.works.size() == m_threads_num, "LLMMLP gate_up/down works count mismatch");
             for (size_t ithr = 0LU; ithr < m_threads_num; ithr++) {
                 auto C1_size = gate_up.works[ithr].set_C(M, reinterpret_cast<float*>(cur_scratch_base));
                 auto C2_size = down.works[ithr].set_C(M, reinterpret_cast<float*>(cur_scratch_base));

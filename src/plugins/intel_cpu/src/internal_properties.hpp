@@ -8,6 +8,7 @@
 #include <istream>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -72,6 +73,17 @@ static constexpr Property<SnippetsMode, PropertyMutability::RW> snippets_mode{"S
  * tests.
  */
 static constexpr Property<bool, PropertyMutability::RW> enable_tensor_parallel{"ENABLE_TENSOR_PARALLEL"};
+
+/**
+ * @brief Read-only property that reports the tensor parallel ranks actually created for a compiled model.
+ * Each entry describes one rank as "rank<i>:socket<s>:numa<n>[+<n>...]:threads<t>", for example
+ * "rank0:socket0:numa0:threads32". Socket and NUMA ids are the OS ids, also when the process is restricted by numactl.
+ * An empty list means tensor parallel is not active for this compiled model,
+ * e.g. because the process sees a single NUMA node or the model runs with more than one stream.
+ * It is not listed in ov::supported_properties of the compiled model and must be queried explicitly.
+ */
+static constexpr Property<std::vector<std::string>, PropertyMutability::RO> tensor_parallel_ranks{
+    "CPU_TENSOR_PARALLEL_RANKS"};
 
 /**
  * @brief Define whether to enable sage_attn

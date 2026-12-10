@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "internal_properties.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "openvino/op/constant.hpp"
@@ -28,6 +29,8 @@ struct QKVProjFusionParams {
     bool weights_combined = false;
     int64_t split_axis = -1;
     ov::element::Type split_lengths_type = ov::element::i32;
+    // tensor parallel keeps plain FCs so they can be split per rank
+    bool tensor_parallel = false;
 };
 
 class QKVProjFusionTest : public testing::WithParamInterface<QKVProjFusionParams>,
@@ -49,6 +52,9 @@ public:
         if (obj.param.weights_combined) {
             result << "combined_axis=" << obj.param.split_axis << "_lengths=" << obj.param.split_lengths_type << "_";
         }
+        if (obj.param.tensor_parallel) {
+            result << "tensor_parallel_";
+        }
         result << obj.index;
         return result.str();
     }
@@ -60,6 +66,13 @@ protected:
         auto& param = this->GetParam();
 
         configuration[ov::hint::inference_precision.name()] = "bf16";
+        if (param.tensor_parallel) {
+            // test mode of tensor parallel: two sub-streams even on a single NUMA node
+            configuration[ov::hint::model_distribution_policy.name()] = "TENSOR_PARALLEL";
+            configuration[ov::intel_cpu::enable_tensor_parallel.name()] = "YES";
+            configuration[ov::num_streams.name()] = "1";
+            configuration[ov::inference_num_threads.name()] = "3";
+        }
 
         init_input_shapes({param.inputShape});
 
@@ -128,7 +141,7 @@ protected:
             if (layer_type == "QKVProjection")
                 fused_node_found++;
         }
-        ASSERT_EQ(fused_node_found, 1);
+        ASSERT_EQ(fused_node_found, GetParam().tensor_parallel ? 0 : 1);
     }
 };
 
@@ -168,6 +181,8 @@ const std::vector<QKVProjFusionParams> qkv_params = {
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, false, true, 1, ov::element::i64},
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, false, true, -1, ov::element::i32},
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, true, true, 1, ov::element::i64},
+    // tensor parallel
+    {ishape_qwen2_7b, 3584, 128 * 28, 128 * 4, 128 * 4, false, false, -1, ov::element::i32, true},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_QKVProjFusion,

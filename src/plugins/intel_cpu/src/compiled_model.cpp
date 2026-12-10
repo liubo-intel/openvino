@@ -11,12 +11,15 @@
 #include <memory>
 #include <mutex>
 #include <ostream>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "async_infer_request.h"
 #include "config.h"
 #include "cpu_parallel.hpp"
+#include "cpu_streams_calculation.hpp"
 #include "graph.h"
 #include "graph_context.h"
 #include "infer_request.h"
@@ -32,6 +35,7 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/threading/cpu_message.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
@@ -63,6 +67,35 @@ struct ImmediateSerialExecutor : public ov::threading::ITaskExecutor {
     }
     std::mutex _mutex;
 };
+
+// Describes a tensor parallel rank with OS socket/NUMA ids, which differ from the internal ids under numactl.
+static std::string describe_tensor_parallel_rank(size_t rank, const std::vector<std::vector<int>>& sub_table) {
+    auto org_id = [](int id, int org) {
+        return org >= 0 ? org : id;
+    };
+    std::vector<int> numa_ids;
+    for (const auto& row : sub_table) {
+        const int numa_id = row[STREAM_NUMA_NODE_ID];
+        if (numa_id >= 0) {
+            numa_ids.push_back(org_id(numa_id, get_org_numa_id(numa_id)));
+        }
+    }
+    std::sort(numa_ids.begin(), numa_ids.end());
+    numa_ids.erase(std::unique(numa_ids.begin(), numa_ids.end()), numa_ids.end());
+
+    const int socket_id = sub_table[0][STREAM_SOCKET_ID];
+    std::ostringstream desc;
+    desc << "rank" << rank << ":socket" << (socket_id >= 0 ? org_id(socket_id, get_org_socket_id(socket_id)) : -1)
+         << ":numa";
+    if (numa_ids.empty()) {
+        desc << -1;
+    }
+    for (size_t i = 0; i < numa_ids.size(); i++) {
+        desc << (i > 0 ? "+" : "") << numa_ids[i];
+    }
+    desc << ":threads" << sub_table[0][THREADS_PER_STREAM];
+    return desc.str();
+}
 
 CompiledModel::~CompiledModel() {
     if (m_has_sub_compiled_models) {
@@ -156,14 +189,18 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         auto sub_cfg = m_cfg;
         sub_cfg.numSubStreams = 0;
         sub_cfg.enableNodeSplit = true;
-        auto streams_info_table = m_cfg.streamExecutorConfig.get_streams_info_table();
+        auto sub_streams_tables = get_sub_streams_tables(m_cfg.streamExecutorConfig.get_streams_info_table());
+        OPENVINO_ASSERT(sub_streams_tables.size() == static_cast<size_t>(m_cfg.numSubStreams),
+                        "Tensor parallel sub-streams count mismatch: ",
+                        sub_streams_tables.size(),
+                        " vs ",
+                        m_cfg.numSubStreams);
         auto message = message_manager();
         m_sub_memory_manager = std::make_shared<SubMemoryManager>(m_cfg.numSubStreams);
         message->set_num_sub_streams(m_cfg.numSubStreams);
         for (int i = 0; i < m_cfg.numSubStreams; i++) {
-            std::vector<std::vector<int>> sub_streams_table;
-            sub_streams_table.push_back(streams_info_table[i + 1]);
-            sub_streams_table[0][NUMBER_OF_STREAMS] = 1;
+            auto& sub_streams_table = sub_streams_tables[i];
+            m_tensor_parallel_ranks.push_back(describe_tensor_parallel_rank(i, sub_streams_table));
             sub_cfg.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor",
                                                                     1,
                                                                     1,
@@ -391,6 +428,10 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     if (name == ov::intel_cpu::enable_tensor_parallel) {
         const auto& enable_tensor_parallel = config.enableTensorParallel;
         return enable_tensor_parallel;
+    }
+    // not listed in supported_properties, so tools dumping all properties skip it; query it explicitly
+    if (name == ov::intel_cpu::tensor_parallel_ranks) {
+        return decltype(ov::intel_cpu::tensor_parallel_ranks)::value_type(m_tensor_parallel_ranks);
     }
     if (name == ov::intel_cpu::tbb_partitioner) {
         return config.tbbPartitioner;

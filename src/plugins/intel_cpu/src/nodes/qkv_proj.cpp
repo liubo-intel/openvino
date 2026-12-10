@@ -55,6 +55,7 @@ namespace ov::intel_cpu::node {
 #if defined(OPENVINO_ARCH_X86_64)
 static std::vector<int> allocate_workers(const std::vector<int>& grouped_works, int n_workers) {
     auto n_groups = grouped_works.size();
+    OPENVINO_ASSERT(static_cast<size_t>(n_workers) >= n_groups, "QKVProjection needs at least one worker per group");
     // allocate 1 worker for each group
     std::vector<int> g_workers(n_groups, 1);
     size_t left_workers = n_workers - n_groups;
@@ -104,7 +105,8 @@ struct QKVProjection::Executor : public QKVProjection::ExecutorBase {
 
         auto K = w0.size(1);
         OPENVINO_ASSERT((K % cache_blk_k_size) == 0);
-        m_threads_num = parallel_get_max_threads();
+        // one work per q/k/v group at least; extra works run serially when fewer threads are available
+        m_threads_num = static_cast<size_t>(std::max(parallel_get_max_threads(), 3));
         auto num_blk_K = K / cache_blk_k_size;
         int stride_in_bytes = K * weight_element_size;
 

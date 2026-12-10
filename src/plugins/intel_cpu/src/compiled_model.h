@@ -101,6 +101,7 @@ private:
     std::vector<std::shared_ptr<CompiledModel>> m_sub_compiled_models;
     std::shared_ptr<SubMemoryManager> m_sub_memory_manager = nullptr;
     bool m_has_sub_compiled_models = false;
+    std::vector<std::string> m_tensor_parallel_ranks;
     bool m_optimized_single_stream = false;
     std::string m_runtime_requirements;
 };

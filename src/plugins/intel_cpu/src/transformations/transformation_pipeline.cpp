@@ -1199,7 +1199,10 @@ void Transformations::PostLpt() {
     auto can_use_amx_fp16 = dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx_fp16) &&
                             (config.inferencePrecision == element::f16);
 
-    if (can_use_amx_bf16_int8 || can_use_amx_fp16) {
+    // Fused MLP/QKV nodes are not tensor-parallel aware: keep plain FCs so they can be split per rank.
+    // They would also be built by the 1-thread main TP graph, which these kernels do not expect.
+    const bool tensor_parallel = config.numSubStreams > 0;
+    if ((can_use_amx_bf16_int8 || can_use_amx_fp16) && !tensor_parallel) {
         const auto fcDynamicQuantizationGroupSize = config.fcDynamicQuantizationGroupSize;
         CPU_REGISTER_PASS_X64(postLPTPassManager, MLPFusion);
         CPU_SET_CALLBACK_X64(

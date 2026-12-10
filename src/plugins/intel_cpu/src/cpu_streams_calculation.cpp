@@ -1113,6 +1113,22 @@ std::vector<std::vector<int>> get_streams_rank_table(const std::vector<std::vect
     return rank_table;
 }
 
+std::vector<std::vector<std::vector<int>>> get_sub_streams_tables(
+    const std::vector<std::vector<int>>& streams_info_table) {
+    std::vector<std::vector<std::vector<int>>> sub_tables;
+    for (const auto& row : streams_info_table) {
+        if (row[NUMBER_OF_STREAMS] < 0) {
+            for (int i = 0; i < -row[NUMBER_OF_STREAMS]; i++) {
+                sub_tables.push_back({row});
+                sub_tables.back()[0][NUMBER_OF_STREAMS] = 1;
+            }
+        } else if (row[NUMBER_OF_STREAMS] == 0 && !sub_tables.empty()) {
+            sub_tables.back().push_back(row);
+        }
+    }
+    return sub_tables;
+}
+
 #if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
 static void configure_arm64_linux_threads(Config& config,
                                           const std::vector<std::vector<int>>& proc_type_table,

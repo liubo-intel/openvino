@@ -86,6 +86,16 @@ std::vector<std::vector<int>> get_streams_rank_table(const std::vector<std::vect
                                                      int& num_sub_streams);
 
 /**
+ * @brief      Split streams info table for tensor parallel into one streams info table per sub stream.
+ * @param[in]  streams_info_table is streams information table for tensor parallel. A row with negative number of
+ *             streams starts a sub stream, the following rows with zero streams list its processors when the sub
+ *             stream spans several NUMA nodes or processor types.
+ * @return     streams info tables of sub streams, each one describes a single stream.
+ */
+std::vector<std::vector<std::vector<int>>> get_sub_streams_tables(
+    const std::vector<std::vector<int>>& streams_info_table);
+
+/**
  * @brief      Get model_prefer_threads
  * @param[in]  num_streams is target streams set by user via NUM_STREAMS or hints.
  *               - input "0" mean function generate the optimal number of streams

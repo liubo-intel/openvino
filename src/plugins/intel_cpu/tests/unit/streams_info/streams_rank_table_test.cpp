@@ -122,4 +122,59 @@ INSTANTIATE_TEST_SUITE_P(StreamsRankTable,
                                          _1sockets_mock_2,
                                          _1sockets_mock_3));
 
+struct SubStreamsTablesTestCase {
+    std::vector<std::vector<int>> stream_info_table;
+    std::vector<std::vector<std::vector<int>>> sub_streams_tables;
+};
+
+class SubStreamsTablesTests : public ov::test::TestsCommon,
+                              public testing::WithParamInterface<SubStreamsTablesTestCase> {};
+
+TEST_P(SubStreamsTablesTests, SubStreamsTablesTest) {
+    const auto& test_data = GetParam();
+    ASSERT_EQ(test_data.sub_streams_tables, ov::intel_cpu::get_sub_streams_tables(test_data.stream_info_table));
+}
+
+// each sub stream fits into one NUMA node
+SubStreamsTablesTestCase _2sockets_sub_tables_single_row = {
+    {{1, MAIN_CORE_PROC, 64, -1, -1}, {-1, MAIN_CORE_PROC, 32, 0, 0}, {-1, MAIN_CORE_PROC, 32, 2, 1}},
+    {{{1, MAIN_CORE_PROC, 32, 0, 0}}, {{1, MAIN_CORE_PROC, 32, 2, 1}}},
+};
+// each sub stream spans two NUMA nodes of its socket, e.g. 24 cores per SNC node and 32 threads per rank
+SubStreamsTablesTestCase _2sockets_sub_tables_mixed_rows = {
+    {{1, ALL_PROC, 64, -1, -1},
+     {-1, ALL_PROC, 32, -1, 1},
+     {0, MAIN_CORE_PROC, 24, 3, 1},
+     {0, MAIN_CORE_PROC, 8, 2, 1},
+     {-1, ALL_PROC, 32, -1, 0},
+     {0, MAIN_CORE_PROC, 24, 0, 0},
+     {0, MAIN_CORE_PROC, 8, 1, 0}},
+    {{{1, ALL_PROC, 32, -1, 1}, {0, MAIN_CORE_PROC, 24, 3, 1}, {0, MAIN_CORE_PROC, 8, 2, 1}},
+     {{1, ALL_PROC, 32, -1, 0}, {0, MAIN_CORE_PROC, 24, 0, 0}, {0, MAIN_CORE_PROC, 8, 1, 0}}},
+};
+// test mode of tensor parallel on a single NUMA node
+SubStreamsTablesTestCase _1socket_sub_tables_test_mode = {
+    {{1, MAIN_CORE_PROC, 8, 0, 0}, {-1, MAIN_CORE_PROC, 4, 0, 0}, {-1, MAIN_CORE_PROC, 4, 0, 0}},
+    {{{1, MAIN_CORE_PROC, 4, 0, 0}}, {{1, MAIN_CORE_PROC, 4, 0, 0}}},
+};
+SubStreamsTablesTestCase _1socket_sub_tables_grouped = {
+    {{1, MAIN_CORE_PROC, 16, 0, 0}, {-4, MAIN_CORE_PROC, 4, 0, 0}},
+    {{{1, MAIN_CORE_PROC, 4, 0, 0}},
+     {{1, MAIN_CORE_PROC, 4, 0, 0}},
+     {{1, MAIN_CORE_PROC, 4, 0, 0}},
+     {{1, MAIN_CORE_PROC, 4, 0, 0}}},
+};
+SubStreamsTablesTestCase _1socket_sub_tables_no_tp = {
+    {{1, MAIN_CORE_PROC, 16, 0, 0}},
+    {},
+};
+
+INSTANTIATE_TEST_SUITE_P(SubStreamsTables,
+                         SubStreamsTablesTests,
+                         testing::Values(_2sockets_sub_tables_single_row,
+                                         _2sockets_sub_tables_mixed_rows,
+                                         _1socket_sub_tables_test_mode,
+                                         _1socket_sub_tables_grouped,
+                                         _1socket_sub_tables_no_tp));
+
 }  // namespace
