@@ -162,6 +162,7 @@
 #include "transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp"
 #include "transformations/cpu_opset/common/pass/ngram_fusion.hpp"
 #include "transformations/cpu_opset/common/pass/permute_slice_n_interpolation.hpp"
+#include "transformations/cpu_opset/common/pass/remove_fake_convert_before_sdpa.hpp"
 #include "transformations/cpu_opset/common/pass/stateful_sdpa_fusion.hpp"
 #include "transformations/cpu_opset/common/pass/swap_convert_transpose.hpp"
 #include "transformations/cpu_opset/convert_to_cpu_specific_opset.hpp"
@@ -479,6 +480,12 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::InitNodeInfo);
     const bool useLpt = !defaultPrecisions.empty();
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::CompressedGatherTransformation);
+    // fp8 dictionaries (the common pass only takes u8/i8/u4/i4): without GatherCompressed, an fp8 embedding that is
+    // tied with lm_head shares one decompression subgraph with the lm_head MatMul, which then gets constant folded to
+    // f32, so the embedding becomes a f32 Gather (4x memory) and lm_head a bf16 FC instead of a native fp8 one.
+    CPU_REGISTER_PASS_COMMON(decompression_handling_manager,
+                             ov::pass::ConvertGatherToGatherCompressed,
+                             std::vector<ov::element::Type>{ov::element::f8e4m3, ov::element::f8e5m2});
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::MarkShapeOfSubgraphs);
     // We need to fuse Transpose to MatMul to have a simpler callback for the next transformation
     CPU_REGISTER_PASS_X64(decompression_handling_manager, ov::pass::TransposeMatMul);
@@ -598,6 +605,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         },
         ov::pass::KeepConstAndDecompression);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::AUGRUCellFusion);
+    // fp8 (NNCF) models: FakeConvert on the SDPA inputs breaks the stateful SDPA fusion below.
+    // TODO: drop this pass / fold the fp8 scales into SDPA once SDPA takes fp8 inputs.
+    CPU_REGISTER_PASS_COMMON(manager, RemoveFakeConvertBeforeSDPA);
     CPU_REGISTER_PASS_COMMON(manager, SDPASubgraphFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
