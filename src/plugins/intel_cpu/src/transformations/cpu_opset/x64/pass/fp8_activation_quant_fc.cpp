@@ -26,6 +26,7 @@
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/util/pp.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "utils/general_utils.h"
 
@@ -82,7 +83,7 @@ Fp8ActivationQuantizationFC::Fp8ActivationQuantizationFC(bool useStaticScale) {
     MATCHER_SCOPE(Fp8ActivationQuantizationFC);
     auto fc_m = ov::pass::pattern::wrap_type<ov::op::internal::FullyConnectedCompressed>();
 
-    ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         const auto fc = ov::as_type_ptr<ov::op::internal::FullyConnectedCompressed>(m.get_match_root());
         if (!fc || transformation_callback(fc) || !isFp8(fc->get_input_element_type(1))) {
             return false;

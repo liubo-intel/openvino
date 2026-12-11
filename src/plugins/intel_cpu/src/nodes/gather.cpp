@@ -37,6 +37,8 @@
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/core/type/float8_e4m3.hpp"
+#include "openvino/core/type/float8_e5m2.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "shape_inference/custom/gather.hpp"
@@ -153,7 +155,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
     dataPrecision = getOriginalInputPrecisionAtPort(GATHER_DATA);
     // gather support same input and output precision or
     // input precision (f16/bf16) to output precision (f32) by convert node fusion.
-    // gather_compressed support input precision (u4/i4/u8/i8) to output precision (f16/bf16/f32).
+    // gather_compressed support input precision (u4/i4/u8/i8/f8e4m3/f8e5m2) to output precision (f16/bf16/f32).
     outPrecision = compressed ? getOriginalOutputPrecisionAtPort(0) : dataPrecision;
     if (!fusedWith.empty()) {
         outPrecision = fusedWith[fusedWith.size() - 1]->getOriginalOutputPrecisionAtPort(0);
@@ -192,8 +194,14 @@ void Gather::initSupportedPrimitiveDescriptors() {
         }
     }
     if (compressed) {
-        // gatherCompressed support input precision (u4/i4/u8/i8) to output precision (f16/bf16/f32).
-        if (none_of(dataPrecision, ov::element::u8, ov::element::u4, ov::element::i8, ov::element::i4)) {
+        // gatherCompressed support input precision (u4/i4/u8/i8/f8e4m3/f8e5m2) to output precision (f16/bf16/f32).
+        if (none_of(dataPrecision,
+                    ov::element::u8,
+                    ov::element::u4,
+                    ov::element::i8,
+                    ov::element::i4,
+                    ov::element::f8e4m3,
+                    ov::element::f8e5m2)) {
             dataPrecision = ov::element::f32;
         }
 
@@ -902,7 +910,9 @@ private:
                   ctx,
                   ctx.inType,
                   OV_CASE(ov::element::u8, uint8_t),
-                  OV_CASE(ov::element::i8, int8_t));
+                  OV_CASE(ov::element::i8, int8_t),
+                  OV_CASE(ov::element::f8e4m3, ov::float8_e4m3),
+                  OV_CASE(ov::element::f8e5m2, ov::float8_e5m2));
     }
     void ExecCompressed4Bit_dispatch(ExecCompressedContext& ctx) {
         switch (ctx.inType) {
