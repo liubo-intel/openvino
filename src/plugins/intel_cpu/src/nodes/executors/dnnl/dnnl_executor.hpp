@@ -21,6 +21,7 @@
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
+#include "nodes/executors/dnnl/dnnl_matmul_shape_agnostic_data.hpp"
 #include "nodes/executors/dnnl/dnnl_utils.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
@@ -46,7 +47,7 @@ public:
           m_shapeAgnosticData(Primitive::createShapeAgnosticData(m_attrs, memory, m_context, cacheWeights)),
           m_primArgs(m_shapeAgnosticData->m_primAttrs.dnnlArgs),
           m_fc3Das2D(fc3Das2D),
-          m_dynQuantGroupSize(dynQuantGroupSize(*m_shapeAgnosticData)) {}
+          m_fp8SrcQuant(fp8SrcQuantization(*m_shapeAgnosticData)) {}
     bool update(const MemoryArgs& memory) override {
         const auto primitive = createPrimitive(memory, m_attrs);
         if (!primitive) {
@@ -58,7 +59,7 @@ public:
     }
 
     void execute(const MemoryArgs& memory) override {
-        if (m_dynQuantGroupSize != 0) {
+        if (quantizesSrc()) {
             quantizeSrc(memory);
         } else if (resetSrcMemoryDataHandle) {
             m_primArgs[DNNL_ARG_SRC].set_data_handle(memory.at(ARG_SRC)->getData());
@@ -71,12 +72,12 @@ public:
     }
 
     void execute() override {
-        OPENVINO_ASSERT(m_dynQuantGroupSize == 0, "DnnlExecutor: dynamic quantization requires execute(memory)");
+        OPENVINO_ASSERT(!quantizesSrc(), "DnnlExecutor: src quantization requires execute(memory)");
         m_primitive->execute(m_primArgs);
     }
 
     void execute() const override {
-        OPENVINO_ASSERT(m_dynQuantGroupSize == 0, "DnnlExecutor: dynamic quantization requires execute(memory)");
+        OPENVINO_ASSERT(!quantizesSrc(), "DnnlExecutor: src quantization requires execute(memory)");
         m_primitive->execute(m_primArgs);
     }
 
@@ -93,7 +94,7 @@ public:
         if (curNumaNode == numaNodeID) {
             return;
         }
-        if (m_dynQuantGroupSize != 0) {
+        if (quantizesSrc()) {
             // the qsrc / src scales / scratchpad views share one block, so it is re-created as a whole
             updateDynQuantScratch(m_primitive->scratchPadDesc()->getCurrentMemSize());
         } else {
@@ -118,21 +119,44 @@ public:
 
 private:
     template <typename T, typename = void>
-    struct HasDynQuant : std::false_type {};
+    struct HasFp8SrcQuant : std::false_type {};
     template <typename T>
-    struct HasDynQuant<T, std::void_t<decltype(std::declval<T>().m_dynQuantGroupSize)>> : std::true_type {};
+    struct HasFp8SrcQuant<T, std::void_t<decltype(std::declval<T>().m_fp8SrcQuant)>> : std::true_type {};
 
-    static uint64_t dynQuantGroupSize(const ShapeAgnosticData& data) {
-        if constexpr (HasDynQuant<ShapeAgnosticData>::value) {
-            return data.m_dynQuantGroupSize;
+    // the src quantization of the native fp8 matmul, Mode::None for the shape agnostic data without it
+    static DnnlFp8SrcQuantization fp8SrcQuantization(const ShapeAgnosticData& data) {
+        if constexpr (HasFp8SrcQuant<ShapeAgnosticData>::value) {
+            const auto& quant = data.m_fp8SrcQuant;
+            using Mode = DnnlFp8SrcQuantization::Mode;
+            switch (quant.mode) {
+            case Mode::None:
+                OPENVINO_ASSERT(quant.groupSize == 0 && quant.scale == 0.0F && quant.dequantScale == 0.0F,
+                                "DnnlExecutor: fp8 src quantization parameters without a mode");
+                break;
+            case Mode::Dynamic:
+                OPENVINO_ASSERT(quant.groupSize != 0 && quant.scale == 0.0F && quant.dequantScale == 0.0F,
+                                "DnnlExecutor: dynamic fp8 src quantization requires a group size only");
+                break;
+            case Mode::Static:
+                OPENVINO_ASSERT(quant.groupSize == 0 && quant.scale != 0.0F && quant.dequantScale != 0.0F,
+                                "DnnlExecutor: static fp8 src quantization requires the scales only");
+                break;
+            }
+            return quant;
         } else {
-            return 0;
+            return {};
         }
+    }
+
+    // native fp8 matmul: the executor quantizes the node src (dynamic per token, or with the static model scale)
+    [[nodiscard]] bool quantizesSrc() const {
+        return m_fp8SrcQuant.enabled();
     }
 
     // Native fp8 matmul: the primitive src is fp8 and has src scales. Both, and the primitive scratchpad, are
     // views of one scratch block (qsrc | src scales | scratchpad) owned by the shared scratchpad, re-computed
-    // on every update() since the block may be re-allocated.
+    // on every update() since the block may be re-allocated. With the static quantization the src scale is a
+    // single constant value, kept out of the shared block.
     void updateDynQuantSrcMemory(const PrimitivePtr& newPrimitive, const MemoryArgs& memory) {
         const auto& srcMemory = memory.at(ARG_SRC);
         const auto& srcDims = srcMemory->getShape().getStaticDims();
@@ -141,27 +165,41 @@ private:
         for (size_t i = 0; i + 1 < srcDims.size(); i++) {
             m_dynQuantM *= srcDims[i];
         }
-        OPENVINO_ASSERT(m_dynQuantK % m_dynQuantGroupSize == 0,
+        const bool staticQuant = m_fp8SrcQuant.isStatic();
+        // the static quantization has one multiplier for the whole row
+        const size_t groupSize = staticQuant ? m_dynQuantK : m_fp8SrcQuant.groupSize;
+        OPENVINO_ASSERT(m_dynQuantK % groupSize == 0,
                         "DnnlExecutor: K (",
                         m_dynQuantK,
                         ") is not a multiple of the dynamic quantization group size (",
-                        m_dynQuantGroupSize,
+                        groupSize,
                         ")");
 
         const auto srcPrecision = srcMemory->getPrecision();
-        if (!m_fp8Quantizer || m_fp8Quantizer->srcPrecision() != srcPrecision) {
+        if (!m_fp8Quantizer || m_fp8Quantizer->srcPrecision() != srcPrecision || m_fp8QuantizerGroupSize != groupSize) {
             const auto qsrcPrecision =
                 DnnlExtensionUtils::DataTypeToElementType(newPrimitive->srcDesc()->getDnnlDesc().get_data_type());
-            m_fp8Quantizer.emplace(srcPrecision, qsrcPrecision, m_dynQuantGroupSize);
+            m_fp8Quantizer.emplace(srcPrecision, qsrcPrecision, groupSize, staticQuant);
+            m_fp8QuantizerGroupSize = groupSize;
         }
 
         // the src desc of the primitive is already fp8 and normalized to the rank of the problem
         m_qsrcDnnlDesc = newPrimitive->srcDesc()->getDnnlDesc();
-        auto scaleDims = m_qsrcDnnlDesc.get_dims();
-        scaleDims.back() /= static_cast<dnnl::memory::dim>(m_dynQuantGroupSize);
-        m_srcScaleDnnlDesc = dnnl::memory::desc(scaleDims,
-                                                dnnl::memory::data_type::f32,
-                                                DnnlExtensionUtils::GetPlainFormatByRank(scaleDims.size()));
+        if (staticQuant) {
+            if (!m_staticDequantMem) {
+                const auto& engine = m_context->getEngine();
+                m_staticDequantMem = dnnl::memory(
+                    dnnl::memory::desc({1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::a),
+                    engine);
+                *static_cast<float*>(m_staticDequantMem.get_data_handle()) = m_fp8SrcQuant.dequantScale;
+            }
+        } else {
+            auto scaleDims = m_qsrcDnnlDesc.get_dims();
+            scaleDims.back() /= static_cast<dnnl::memory::dim>(m_fp8SrcQuant.groupSize);
+            m_srcScaleDnnlDesc = dnnl::memory::desc(scaleDims,
+                                                    dnnl::memory::data_type::f32,
+                                                    DnnlExtensionUtils::GetPlainFormatByRank(scaleDims.size()));
+        }
 
         updateDynQuantScratch(newPrimitive->scratchPadDesc()->getCurrentMemSize());
     }
@@ -172,8 +210,9 @@ private:
     }
 
     void updateDynQuantScratch(size_t mmScratchSize) {
+        const bool staticQuant = m_fp8SrcQuant.isStatic();
         m_qsrcSize = alignedSize(m_qsrcDnnlDesc.get_size());
-        m_srcScaleSize = alignedSize(m_srcScaleDnnlDesc.get_size());
+        m_srcScaleSize = staticQuant ? 0 : alignedSize(m_srcScaleDnnlDesc.get_size());
         const size_t total = m_qsrcSize + m_srcScaleSize + alignedSize(mmScratchSize);
 
         const auto combinedDesc = std::make_shared<DnnlBlockedMemoryDesc>(ov::element::u8, Shape({total}));
@@ -181,7 +220,7 @@ private:
 
         const auto& engine = m_context->getEngine();
         m_qsrcMem = dnnl::memory(m_qsrcDnnlDesc, engine, DNNL_MEMORY_NONE);
-        m_srcScaleMem = dnnl::memory(m_srcScaleDnnlDesc, engine, DNNL_MEMORY_NONE);
+        m_srcScaleMem = staticQuant ? m_staticDequantMem : dnnl::memory(m_srcScaleDnnlDesc, engine, DNNL_MEMORY_NONE);
         m_mmScratchMem = dnnl::memory(dnnl::memory::desc({static_cast<dnnl::memory::dim>(mmScratchSize)},
                                                          dnnl::memory::data_type::u8,
                                                          dnnl::memory::format_tag::a),
@@ -199,12 +238,23 @@ private:
     void refreshDynQuantScratchHandles() {
         auto* base = static_cast<uint8_t*>(m_scratchPadMemory->getData());
         m_qsrcMem.set_data_handle(base);
-        m_srcScaleMem.set_data_handle(base + m_qsrcSize);
+        if (!m_fp8SrcQuant.isStatic()) {
+            m_srcScaleMem.set_data_handle(base + m_qsrcSize);
+        }
         m_mmScratchMem.set_data_handle(base + m_qsrcSize + m_srcScaleSize);
     }
 
     void quantizeSrc(const MemoryArgs& memory) {
         refreshDynQuantScratchHandles();
+        if (m_fp8SrcQuant.isStatic()) {
+            m_fp8Quantizer->quantizeStatic(memory.at(ARG_SRC)->getData(),
+                                           static_cast<uint8_t*>(m_qsrcMem.get_data_handle()),
+                                           m_fp8SrcQuant.scale,
+                                           m_dynQuantM,
+                                           m_dynQuantK,
+                                           m_context->getCpuParallel());
+            return;
+        }
         m_fp8Quantizer->quantize(memory.at(ARG_SRC)->getData(),
                                  static_cast<uint8_t*>(m_qsrcMem.get_data_handle()),
                                  static_cast<float*>(m_srcScaleMem.get_data_handle()),
@@ -298,7 +348,7 @@ private:
         const auto& weiDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
         const auto& dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
 
-        if (m_dynQuantGroupSize != 0) {
+        if (quantizesSrc()) {
             updateDynQuantSrcMemory(newPrimitive, memory);
             if (m_fc3Das2D) {
                 updateDstMemory(dstDesc, newPrimitive, memory.at(ARG_DST));
@@ -316,8 +366,8 @@ private:
         updateWeightsMemory(weiDesc, currentPrimitive, newPrimitive, memory.at(ARG_WEI));
         updateBiasMemory(memory.at(ARG_BIAS));
         updatePostOpsMemory(memory);
-        if (m_dynQuantGroupSize == 0) {
-            // with dynamic quantization the scratchpad is a part of the block set by updateDynQuantSrcMemory()
+        if (!quantizesSrc()) {
+            // with src quantization the scratchpad is a part of the block set by updateDynQuantSrcMemory()
             updateScratchPadMem(currentPrimitive, newPrimitive);
         }
     }
@@ -337,8 +387,10 @@ private:
     int curNumaNode = -1;
     bool m_fc3Das2D = false;
 
-    // native fp8 matmul (DnnlMatMulPrimitive with dynamic quantization), inert when m_dynQuantGroupSize == 0
-    uint64_t m_dynQuantGroupSize = 0;
+    // native fp8 matmul (DnnlMatMulPrimitive with src quantization), inert when !quantizesSrc()
+    DnnlFp8SrcQuantization m_fp8SrcQuant;
+    size_t m_fp8QuantizerGroupSize = 0;
+    dnnl::memory m_staticDequantMem;
     size_t m_dynQuantM = 0;
     size_t m_dynQuantK = 0;
     size_t m_qsrcSize = 0;

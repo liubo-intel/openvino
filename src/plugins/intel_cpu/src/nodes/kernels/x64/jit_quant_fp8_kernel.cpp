@@ -33,6 +33,7 @@ struct jit_quant_fp8_compile_params {
     ov::element::Type src_prc;
     ov::element::Type dst_prc;
     size_t group_size = 0;
+    bool static_scale = false;  // fixed multiplier read from scales[0], no amax pass
 };
 
 struct jit_quant_fp8_call_args {
@@ -46,6 +47,7 @@ struct jit_quant_fp8_call_args {
 
 // One dense row, per group: pass 1 takes max(|x|) in the src precision (exact), pass 2 scales x by FP8_MAX / amax
 // in f32, then round to odd -> vcvt[2]ps2phx -> vcvtph2hf8s / vcvtph2bf8s, so x is rounded to fp8 only once.
+// Static scale: pass 1 is skipped, x is scaled by the multiplier given in scales[0].
 class jit_quant_fp8_kernel : public JitKernel<jit_quant_fp8_compile_params, jit_quant_fp8_call_args> {
 public:
     DECLARE_CPU_JIT_AUX_FUNCTIONS(jit_quant_fp8_kernel)
@@ -313,6 +315,10 @@ void jit_quant_fp8_kernel::generate() {
         kmovd(k_tail_amax, reg_tmp.cvt32());
     }
 
+    if (m_jcp.static_scale) {
+        vbroadcastss(vmm_inv, ptr[reg_scales]);
+    }
+
     Label group_loop;
     Label done;
     test(reg_groups, reg_groups);
@@ -320,12 +326,16 @@ void jit_quant_fp8_kernel::generate() {
 
     L(group_loop);
     {
-        amax_pass();
+        if (!m_jcp.static_scale) {
+            amax_pass();
+        }
         convert_pass();
 
         add(reg_src, G * m_jcp.src_prc.size());
         add(reg_dst, G);
-        add(reg_scales, sizeof(float));
+        if (!m_jcp.static_scale) {
+            add(reg_scales, sizeof(float));
+        }
         dec(reg_groups);
         jnz(group_loop, T_NEAR);
     }
@@ -353,22 +363,24 @@ private:
 
 std::shared_ptr<const JitQuantFp8> getJitQuantFp8(ov::element::Type srcPrecision,
                                                   ov::element::Type dstPrecision,
-                                                  size_t groupSize) {
+                                                  size_t groupSize,
+                                                  bool staticScale) {
     if (!mayiuse(avx10_2) || groupSize == 0 ||
         !any_of(srcPrecision, ov::element::f32, ov::element::bf16, ov::element::f16) ||
         !any_of(dstPrecision, ov::element::f8e4m3, ov::element::f8e5m2)) {
         return nullptr;
     }
 
-    using CacheKey = std::tuple<ov::element::Type_t, ov::element::Type_t, size_t>;
+    using CacheKey = std::tuple<ov::element::Type_t, ov::element::Type_t, size_t, bool>;
     static std::mutex cacheMutex;
     static std::map<CacheKey, std::shared_ptr<const JitQuantFp8>> cache;
 
-    const CacheKey key{srcPrecision, dstPrecision, groupSize};
+    const CacheKey key{srcPrecision, dstPrecision, groupSize, staticScale};
     std::lock_guard<std::mutex> lock(cacheMutex);
     auto& kernel = cache[key];
     if (!kernel) {
-        kernel = std::make_shared<JitQuantFp8Impl>(jit_quant_fp8_compile_params{srcPrecision, dstPrecision, groupSize});
+        kernel = std::make_shared<JitQuantFp8Impl>(
+            jit_quant_fp8_compile_params{srcPrecision, dstPrecision, groupSize, staticScale});
     }
     return kernel;
 }

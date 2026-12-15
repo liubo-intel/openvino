@@ -12,7 +12,7 @@
 
 #include "memory_desc/dnnl_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
-#include "nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp"
+#include "nodes/executors/dnnl/dnnl_matmul_shape_agnostic_data.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/matmul_config.hpp"
@@ -20,6 +20,7 @@
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/type/element_type.hpp"
 #include "thread_pool_imp.hpp"
+#include "utils/general_utils.h"
 
 namespace ov::intel_cpu {
 
@@ -34,9 +35,9 @@ class DnnlMatMulPrimitive {
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
-        // Native fp8 path: the primitive src is fp8 (quantized by the executor), while the key's src desc is the
-        // node-level f32/bf16/f16 one, so it must be a part of the key.
-        bool dynQuant = false;
+        // Native fp8 path: the primitive src is fp8 of this type (quantized by the executor), while the key's src
+        // desc is the node-level f32/bf16/f16 one, so it must be a part of the key. undef: no quantization.
+        dnnl::memory::data_type qsrcType = dnnl::memory::data_type::undef;
 
         [[nodiscard]] size_t hash() const;
         bool operator==(const Key& rhs) const;
@@ -83,15 +84,22 @@ public:
         return ov::element::f8e4m3;
     }
 
-    static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
-                                                            const MemoryArgs& memory,
-                                                            const ExecutorContext::CPtr& context,
-                                                            bool cacheWeights);
+    // FC semantic with a static fp8 src quantization (the static activation quantization of the model): the executor
+    // quantizes the src to attrs.fp8StaticSrcType with the fixed attrs.fp8StaticSrcScale, the primitive has a common
+    // src scale attrs.fp8StaticSrcDequantScale.
+    static bool useStaticQuantization(const MatMulAttrs& attrs) {
+        return attrs.fcSemantic && any_of(attrs.fp8StaticSrcType, ov::element::f8e4m3, ov::element::f8e5m2);
+    }
 
-    static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const FCAttrs& fcAttrs,
-                                                            const MemoryArgs& memory,
-                                                            const ExecutorContext::CPtr& context,
-                                                            bool cacheWeights);
+    static DnnlMatMulShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
+                                                                  const MemoryArgs& memory,
+                                                                  const ExecutorContext::CPtr& context,
+                                                                  bool cacheWeights);
+
+    static DnnlMatMulShapeAgnosticDataPtr createShapeAgnosticData(const FCAttrs& fcAttrs,
+                                                                  const MemoryArgs& memory,
+                                                                  const ExecutorContext::CPtr& context,
+                                                                  bool cacheWeights);
 
     static DnnlMemoryDescPtr makeTransposedWeightDescriptor(const DnnlMemoryDescPtr& srcDesc,
                                                             const DnnlMemoryDescPtr& dstDesc,
@@ -100,7 +108,7 @@ public:
     static std::shared_ptr<DnnlMatMulPrimitive> create(const MemoryArgs& memory,
                                                        const MatMulAttrs& attrs,
                                                        ExecutorContext::CPtr context,
-                                                       const DnnlShapeAgnosticDataPtr& shapeAgnosticData);
+                                                       const DnnlMatMulShapeAgnosticDataPtr& shapeAgnosticData);
 
 private:
     dnnl::stream m_stream;

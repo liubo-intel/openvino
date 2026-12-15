@@ -13,6 +13,7 @@
 #include "nodes/executors/dnnl/dnnl_executor.hpp"
 #include "nodes/executors/dnnl/dnnl_fullyconnected_primitive.hpp"
 #include "nodes/executors/dnnl/dnnl_matmul_primitive.hpp"
+#include "nodes/executors/dnnl/dnnl_matmul_shape_agnostic_data.hpp"
 #include "nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_config.hpp"
@@ -169,9 +170,8 @@ static const TypeMapping dnnlMatMulTypeMapping {
     // @todo explicitly cover configuration limitations for oneDNN on ARM
 };
 
-// Native f8 x f8 matmul (fullyconnected_dnnl_matmul_fp8): src and weights keep their precision. A f32 / bf16 / f16
-// src is quantized to fp8 inside the executor (dynamic), so that fp8 src is not a node-level type; a fp8 src comes
-// from the static quantization of the model (see Fp8ActivationQuantizationFC).
+// Native f8 x f8 matmul: src and weights keep their precision. A f32 / bf16 / f16 src is quantized to fp8 by the
+// executor (dynamic or static scale); a fp8 src is already quantized in the graph (see Fp8ActivationQuantizationFC).
 static const TypeMapping dnnlMatMulFp8TypeMapping {
     // {src, wei, bia, dst}                                   pt<src, wei, bias, dst>
     {{_f32 | _bf16 | _f16, _f8e4m3 | _f8e5m2, _any, _any},    {bypass(), bypass(), use<0>(), use<0>()}},
@@ -465,12 +465,12 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                const MemoryArgs& memory,
                const ExecutorContext::CPtr& context) -> ExecutorPtr {
                 const bool hasBias = !memory.at(ARG_BIAS)->getDesc().empty();
-                // Dynamic: the fp8 weights have per-OC scales, so the effective activation group,
-                // max(hint, weights group), is the whole IC: one scale per token. Static (fp8 src): no runtime
-                // quantization, the dequantization is a post-op of the FC.
+                // Dynamic: the fp8 weights have per-OC scales, so one activation scale per token (group = IC).
+                // Static: fp8 src quantized in the graph, or quantized by the executor with the model scale.
                 const auto& weiDims = memory.at(ARG_WEI)->getDescPtr()->getShape().getStaticDims();
                 const auto ic = attrs.weightsNonTransposed ? weiDims[0] : weiDims[1];
                 const bool fp8Src = any_of(memory.at(ARG_SRC)->getPrecision(), f8e4m3, f8e5m2);
+                const bool staticQuant = !fp8Src && any_of(attrs.fp8StaticSrcQuant.type, f8e4m3, f8e5m2);
                 MatMulAttrs matMulAttrs {
                     false,
                     true,
@@ -479,14 +479,19 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     false,
                     true,
                     true,
-                    fp8Src ? 0 : static_cast<uint64_t>(ic),
+                    (fp8Src || staticQuant) ? 0 : static_cast<uint64_t>(ic),
                     {},
                     attrs.postOps
                 };
+                if (staticQuant) {
+                    matMulAttrs.fp8StaticSrcType = attrs.fp8StaticSrcQuant.type;
+                    matMulAttrs.fp8StaticSrcScale = attrs.fp8StaticSrcQuant.scale;
+                    matMulAttrs.fp8StaticSrcDequantScale = attrs.fp8StaticSrcQuant.dequantScale;
+                }
 
                 return std::make_shared<
-                    DnnlExecutor<DnnlMatMulPrimitive, MatMulAttrs, DnnlShapeAgnosticData,
-                                 DefaultInstantiator<DnnlMatMulPrimitive, MatMulAttrs, DnnlShapeAgnosticData>>>(
+                    DnnlExecutor<DnnlMatMulPrimitive, MatMulAttrs, DnnlMatMulShapeAgnosticData,
+                                 DefaultInstantiator<DnnlMatMulPrimitive, MatMulAttrs, DnnlMatMulShapeAgnosticData>>>(
                     matMulAttrs,
                     memory,
                     context,
@@ -541,8 +546,8 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 };
 
                 return std::make_shared<
-                    DnnlExecutor<DnnlMatMulPrimitive, MatMulAttrs, DnnlShapeAgnosticData,
-                                 DefaultInstantiator<DnnlMatMulPrimitive, MatMulAttrs, DnnlShapeAgnosticData>>>(
+                    DnnlExecutor<DnnlMatMulPrimitive, MatMulAttrs, DnnlMatMulShapeAgnosticData,
+                                 DefaultInstantiator<DnnlMatMulPrimitive, MatMulAttrs, DnnlMatMulShapeAgnosticData>>>(
                     matMulAttrs,
                     memory,
                     context,

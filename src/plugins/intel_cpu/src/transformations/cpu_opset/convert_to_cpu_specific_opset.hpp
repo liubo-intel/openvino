@@ -102,6 +102,7 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
     if (hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0) {
         const bool useStaticScale =
             !config.fcDynamicQuantizationGroupSizeSetExplicitly && !config.fcDynamicQuantizationGroupSizeFromRtInfo;
+        // static: the FC quantizes its src with the model scale, the scalar FakeConvert chain is not executed
         CPU_REGISTER_PASS_X64(manager, Fp8ActivationQuantizationFC, useStaticScale);
     }
 #endif

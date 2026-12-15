@@ -7,6 +7,7 @@
 
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_matmul_primitive.hpp"
+#include "nodes/executors/dnnl/dnnl_matmul_shape_agnostic_data.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_config.hpp"
 #include "nodes/executors/executor_implementation.hpp"
@@ -118,7 +119,7 @@ const std::vector<ExecutorImplementation<MatMulAttrs>>& getImplementations() {
                                                  matmulMappingNotation);
             },
             AcceptsAnyShape<MatMulAttrs>,
-            CreateDnnlDefault<DnnlMatMulPrimitive, MatMulAttrs>{true, true}
+            CreateDnnlDefault<DnnlMatMulPrimitive, MatMulAttrs, DnnlMatMulShapeAgnosticData>{true, true}
             )
     };
 

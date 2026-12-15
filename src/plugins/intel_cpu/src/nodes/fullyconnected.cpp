@@ -52,6 +52,7 @@
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #if defined(OPENVINO_ARCH_X86_64)
+#    include "transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.hpp"
 #    include "transformations/rt_info/disable_precision_conversion.hpp"
 #    include "utils/precision_support.h"
 #endif
@@ -325,6 +326,12 @@ FullyConnected::FullyConnected(const std::shared_ptr<ov::Node>& op, const GraphC
         mapArgToInput(m_atoi, ARG_WEI | ARG_ATTR_SCALES, WEIGHT_SCALES);
         mapArgToInput(m_atoi, ARG_WEI | ARG_ATTR_ZERO_POINTS, WEIGHT_ZERO_POINTS);
         algorithm = Algorithm::FullyConnectedCompressed;
+#if defined(OPENVINO_ARCH_X86_64)
+        // static fp8 activation quantization moved into the FC (native f8 x f8 matmul only)
+        if (const auto quantization = getFp8StaticSrcQuantization(op)) {
+            attrs.fp8StaticSrcQuant = {quantization->type, quantization->scale, quantization->dequantScale};
+        }
+#endif
     } else if (ov::is_type<const ov::op::internal::FullyConnectedQuantizedLegacy>(op)) {
         mapArgToInput(m_atoi, ARG_DST_DEQ_SCALE, 3);
         algorithm = Algorithm::FullyConnectedQuantizedLegacy;

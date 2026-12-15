@@ -19,13 +19,15 @@ namespace ov::intel_cpu::kernel {
 class JitQuantFp8 {
 public:
     virtual ~JitQuantFp8() = default;
-    // Quantizes numGroups consecutive groups of one dense row.
+    // Quantizes numGroups consecutive groups of one dense row from src to dst. Dynamic: also writes one scale
+    // per group to scales. Static: reads the multiplier from scales[0], does not write scales.
     virtual void operator()(const void* src, uint8_t* dst, float* scales, size_t numGroups) const = 0;
 };
 
 // Returns a cached kernel, or nullptr when the CPU has no AVX10.2 or the precisions are not supported.
 std::shared_ptr<const JitQuantFp8> getJitQuantFp8(ov::element::Type srcPrecision,
                                                   ov::element::Type dstPrecision,
-                                                  size_t groupSize);
+                                                  size_t groupSize,
+                                                  bool staticScale = false);
 
 }  // namespace ov::intel_cpu::kernel

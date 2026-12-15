@@ -165,11 +165,11 @@ struct CreateDnnlDefault {
     CreateDnnlDefault() = default;
 
     ExecutorPtr operator()(const Attrs& attrs, const MemoryArgs& memory, const ExecutorContext::CPtr& context) const {
-        return std::make_shared<DnnlExecutor<Primitive, Attrs, DnnlShapeAgnosticData, Instantiator>>(attrs,
-                                                                                                     memory,
-                                                                                                     context,
-                                                                                                     m_cacheWeights,
-                                                                                                     m_fc3Das2D);
+        return std::make_shared<DnnlExecutor<Primitive, Attrs, ShapeAgnosticData, Instantiator>>(attrs,
+                                                                                                 memory,
+                                                                                                 context,
+                                                                                                 m_cacheWeights,
+                                                                                                 m_fc3Das2D);
     }
 
 private:

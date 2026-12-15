@@ -24,6 +24,8 @@ class JitQuantFp8;
 //   scale = a / FP8_MAX               (written to scales[m * K / group_size + g])
 //   q     = fp8_rne_satfinite(x * (FP8_MAX / a))
 // FP8_MAX is 448 for f8e4m3 and 57344 for f8e5m2.
+// Static mode (staticScale = true): no amax, a fixed multiplier s calibrated offline (the scale of the model's static
+// fp8 activation quantization) is used for every element: q = fp8_rne_satfinite(x * s), no scales are written.
 constexpr float fp8QuantMinAmax = 1e-30F;
 
 float fp8MaxValue(ov::element::Type fp8Type);
@@ -32,19 +34,40 @@ class Fp8SrcQuantizer {
 public:
     // srcPrecision: f32 / bf16 / f16, dstPrecision: f8e4m3 / f8e5m2.
     // Runs the AVX10.2 JIT kernel, so the CPU must support AVX10.2 (as the native fp8 matmul does).
-    Fp8SrcQuantizer(ov::element::Type srcPrecision, ov::element::Type dstPrecision, size_t groupSize);
+    Fp8SrcQuantizer(ov::element::Type srcPrecision,
+                    ov::element::Type dstPrecision,
+                    size_t groupSize,
+                    bool staticScale = false);
 
-    // src: [M, K] dense, dst: [M, K] dense, scales: [M, K / groupSize] dense.
+    // Dynamic mode. src: [M, K] dense, dst: [M, K] dense, scales: [M, K / groupSize] dense.
     void quantize(const void* src, uint8_t* dst, float* scales, size_t M, size_t K, const CpuParallelPtr& cpuParallel)
         const;
+
+    // Static mode. src: [M, K] dense, dst: [M, K] dense, q = fp8_rne_satfinite(src * scale).
+    void quantizeStatic(const void* src,
+                        uint8_t* dst,
+                        float scale,
+                        size_t M,
+                        size_t K,
+                        const CpuParallelPtr& cpuParallel) const;
 
     [[nodiscard]] ov::element::Type srcPrecision() const {
         return m_srcPrecision;
     }
 
 private:
+    // quantizes M rows of K; the scales of row m are at scales + m * rowScaleStride (0: one shared multiplier)
+    void run(const void* src,
+             uint8_t* dst,
+             float* scales,
+             size_t rowScaleStride,
+             size_t M,
+             size_t K,
+             const CpuParallelPtr& cpuParallel) const;
+
     ov::element::Type m_srcPrecision;
     size_t m_groupSize;
+    bool m_staticScale;
     std::shared_ptr<const kernel::JitQuantFp8> m_jit;
 };
 
