@@ -40,6 +40,9 @@
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "shape_inference/custom/gathermatmul.hpp"
+#ifdef OPENVINO_ARCH_X86_64
+#    include "transformations/cpu_opset/x64/op/gather_matmul_fused.hpp"
+#endif
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_cpu::node {
@@ -47,11 +50,19 @@ namespace ov::intel_cpu::node {
 bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
         const bool isGatherMatmul = ov::is_type<ov::op::internal::GatherMatmul>(op);
-        const bool isGatherMatmulCompressed = ov::is_type<ov::op::internal::GatherMatmulCompressed>(op);
+        bool isGatherMatmulCompressed = ov::is_type<ov::op::internal::GatherMatmulCompressed>(op);
+        bool isGatherMatmulFused = false;
+#ifdef OPENVINO_ARCH_X86_64
+        if (const auto fused = ov::as_type_ptr<const GatherMatmulFused>(op)) {
+            isGatherMatmulFused = true;
+            isGatherMatmulCompressed = fused->is_compressed();
+        }
+#endif
 
-        if (!isGatherMatmul && !isGatherMatmulCompressed) {
-            errorMessage = "Only GatherMatmul and GatherMatmulCompressed operations are supported. Got: " +
-                           std::string(op->get_type_info().name);
+        if (!isGatherMatmul && !isGatherMatmulCompressed && !isGatherMatmulFused) {
+            errorMessage =
+                "Only GatherMatmul, GatherMatmulCompressed and GatherMatmulFused operations are supported. Got: " +
+                std::string(op->get_type_info().name);
             return false;
         }
 
@@ -167,14 +178,36 @@ GatherMatmul::GatherMatmul(const std::shared_ptr<ov::Node>& op, const GraphConte
 
     algorithm = ov::is_type<ov::op::internal::GatherMatmulCompressed>(op) ? Algorithm::GatherMatmulCompressed
                                                                           : Algorithm::GatherMatmulDefault;
+    bool isFused = false;
+#ifdef OPENVINO_ARCH_X86_64
+    if (const auto fused = ov::as_type_ptr<const GatherMatmulFused>(op)) {
+        isFused = true;
+        algorithm = fused->is_compressed() ? Algorithm::GatherMatmulCompressed : Algorithm::GatherMatmulDefault;
+        const auto& cfg = fused->get_config();
+        m_attrs.activation = cfg.activation == GatherMatmulFused::Activation::SWIGLU_CLAMP
+                                 ? GatherMatmulActivation::SwiGLUClamp
+                                 : GatherMatmulActivation::None;
+        m_attrs.gateIdx = static_cast<size_t>(cfg.gate_idx);
+        m_attrs.swishBeta = cfg.swish_beta;
+        m_attrs.gateMax = cfg.gate_max;
+        m_attrs.upMin = cfg.up_min;
+        m_attrs.upMax = cfg.up_max;
+        m_attrs.upAdd = cfg.up_add;
+        m_attrs.weightedSum = cfg.weighted_sum;
+    }
+#endif
 
     m_atoi[ARG_SRC] = DATA;
     m_atoi[ARG_WEI] = WEIGHTS;
     m_atoi[ARG_SRC_1] = INDICES;
     m_atoi[ARG_BIAS] = BIAS;
-    if (algorithm == Algorithm::GatherMatmulCompressed) {
+    // GatherMatmulFused always has the scales, zero points and routing weights inputs (empty when absent)
+    if (algorithm == Algorithm::GatherMatmulCompressed || isFused) {
         m_atoi[ARG_SRC_3] = WEIGHT_SCALES;
         m_atoi[ARG_SRC_4] = WEIGHT_ZERO_POINTS;
+    }
+    if (isFused) {
+        m_atoi[ARG_SRC_5] = ROUTING_WEIGHTS;
     }
 }
 
@@ -203,6 +236,7 @@ void GatherMatmul::initSupportedPrimitiveDescriptors() {
         algorithm == Algorithm::GatherMatmulCompressed ? makeSrcDesc(WEIGHT_SCALES) : MemoryDescUtils::makeEmptyDesc();
     descs[ARG_SRC_4] = algorithm == Algorithm::GatherMatmulCompressed ? makeSrcDesc(WEIGHT_ZERO_POINTS)
                                                                       : MemoryDescUtils::makeEmptyDesc();
+    descs[ARG_SRC_5] = m_atoi.count(ARG_SRC_5) ? makeSrcDesc(ROUTING_WEIGHTS) : MemoryDescUtils::makeEmptyDesc();
     descs[ARG_DST] = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(dstTypes.front(), getOutputShapeAtPort(0));
 
     m_attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
@@ -218,6 +252,8 @@ void GatherMatmul::initSupportedPrimitiveDescriptors() {
         for (const auto& [argId, portId] : m_atoi) {
             if (nodeDescriptors.count(argId)) {
                 nodeConfig.inConfs[portId] = PortConfig{nodeDescriptors.at(argId)};
+            } else {
+                nodeConfig.inConfs[portId] = PortConfig{descs.at(argId)};
             }
         }
 

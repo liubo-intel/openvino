@@ -22,6 +22,7 @@
 #include "nodes/grouped_matmul.hpp"
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "nodes/gated_residual.h"
+#    include "transformations/cpu_opset/x64/pass/gather_matmul_fusion.hpp"
 #endif
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/model.hpp"
@@ -101,6 +102,8 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
                                                                                                        group_size,
                                                                                                        config);
                           });
+    // Fold the SwiGLU activation / weighted expert sum around GatherMatmul into GatherMatmulFused
+    CPU_REGISTER_PASS_X64(manager, GatherMatmulFusion);
     CPU_REGISTER_PASS_ARM64(manager, ov::pass::ConvertTiledMoeBlockToGatherMatmuls);
     CPU_REGISTER_PASS_ARM64(manager, ov::pass::Validate);
     CPU_REGISTER_PASS_ARM64(manager,

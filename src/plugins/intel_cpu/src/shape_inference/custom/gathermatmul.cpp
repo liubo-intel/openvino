@@ -14,6 +14,10 @@
 #include "cpu_types.h"
 #include "openvino/core/except.hpp"
 #include "shape_inference/shape_inference_status.hpp"
+#ifdef OPENVINO_ARCH_X86_64
+#    include "openvino/core/type.hpp"
+#    include "transformations/cpu_opset/x64/op/gather_matmul_fused.hpp"
+#endif
 #include "utils/general_utils.h"
 
 namespace ov::intel_cpu::node {
@@ -105,9 +109,27 @@ Result GatherMatmulShapeInfer::infer(const std::vector<std::reference_wrapper<co
     // Output shape: [group_size, M, N]
     const size_t group_size = shapeIndices[1];
 
-    VectorDims outputShape = {group_size, matmul_M, matmul_N};
+    const size_t out_N = m_halve_n ? matmul_N / 2 : matmul_N;
+    VectorDims outputShape = m_weighted_sum ? VectorDims{matmul_M, out_N} : VectorDims{group_size, matmul_M, out_N};
 
     return {{std::move(outputShape)}, ShapeInferStatus::success};
+}
+
+ShapeInferPtr GatherMatmulShapeInferFactory::makeShapeInfer() const {
+    // GatherMatmul has fixed transpose settings: transpose_a=false, transpose_b=true
+#ifdef OPENVINO_ARCH_X86_64
+    if (const auto fused = ov::as_type_ptr<const GatherMatmulFused>(m_op)) {
+        const auto& cfg = fused->get_config();
+        return std::make_shared<GatherMatmulShapeInfer>(false,
+                                                        true,
+                                                        cfg.activation == GatherMatmulFused::Activation::SWIGLU_CLAMP,
+                                                        cfg.weighted_sum);
+    }
+#endif
+    OPENVINO_DEBUG_ASSERT(m_op->get_output_partial_shape(0).rank().get_length() == 3,
+                          "GatherMatmul output must be 3D, got rank: ",
+                          m_op->get_output_partial_shape(0).rank().get_length());
+    return std::make_shared<GatherMatmulShapeInfer>(false, true);
 }
 
 }  // namespace ov::intel_cpu::node

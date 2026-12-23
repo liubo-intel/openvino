@@ -54,6 +54,7 @@ private:
         BIAS,
         WEIGHT_SCALES,
         WEIGHT_ZERO_POINTS,
+        ROUTING_WEIGHTS,
     };
 
     Algorithm algorithm = Algorithm::GatherMatmulDefault;

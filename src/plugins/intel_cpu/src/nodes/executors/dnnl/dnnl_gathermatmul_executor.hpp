@@ -33,6 +33,17 @@ public:
 private:
     // The GEMM for an input of the given number of rows, from m_gemmKey through the runtime cache.
     [[nodiscard]] utils::InnerProductPtr createGemm(size_t rows) const;
+    [[nodiscard]] bool isFused() const {
+        return m_attrs.activation != GatherMatmulActivation::None || m_attrs.weightedSum;
+    }
+    // Applies the fused activation to one GEMM output row (N columns) and writes it to dst_row
+    void activateRow(const void* src_row, void* dst_row, ov::element::Type prc) const;
+    // dst[token] = sum over the slots of routing[slot, token] * stage[slot, token], in the slot order
+    void reduceWeighted(const uint8_t* stage, const MemoryArgs& memory, size_t tokens, size_t topk) const;
+
+    GatherMatmulAttrs m_attrs;
+    // Rows of the expert weights, i.e. the GEMM output width (twice the output width with SwiGLU)
+    size_t m_N = 0;
 
     ExecutorContext::CPtr m_context;
 
@@ -46,6 +57,9 @@ private:
     std::shared_ptr<const utils::InnerProductKey> m_gemmKey;
 
     MemoryPtr m_tmpInpBuffer;
+    // Byte offsets in m_tmpInpBuffer of the GEMM output rows and of the per-slot results of the weighted sum
+    size_t m_tmpOutputOffset = 0;
+    size_t m_stageOffset = 0;
     MemoryDescPtr m_tmpInputDesc;
     MemoryDescPtr m_tmpOutputDesc;
 

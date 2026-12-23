@@ -318,6 +318,13 @@ if(X86_64)
             NAME        make_paged_indexer_executor
             NAMESPACE   ov::Extensions::Cpu::XARCH
     )
+    cross_compiled_file(${TARGET_NAME}
+            ARCH AVX512F AVX2 ANY
+                        src/nodes/kernels/gathermatmul_epilogue.cpp
+            API         src/nodes/kernels/gathermatmul_epilogue.hpp
+            NAME        gathermatmul_swiglu gathermatmul_weighted_acc gathermatmul_store
+            NAMESPACE   ov::Extensions::Cpu::XARCH
+    )
 endif()
 ## turboq_rotation.cpp holds scalar setup only (sign cache, env parsing);
 ## SIMD WHT butterfly is inline in turboq_rotation.hpp and gets ISA-specialized

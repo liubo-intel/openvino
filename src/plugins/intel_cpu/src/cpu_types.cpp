@@ -269,6 +269,7 @@ static const TypeToNameMap& get_type_to_name_tbl() {
         {"LoraSubgraph", Type::LoRA},
         {"GatherMatmul", Type::GatherMatmul},
         {"GatherMatmulCompressed", Type::GatherMatmul},
+        {"GatherMatmulFused", Type::GatherMatmul},
         {"GroupedMatMul", Type::GroupedMatMul},
         {"GroupedMatMulCompressed", Type::GroupedMatMul},
         {"GatedDeltaNet", Type::GatedDeltaNet},

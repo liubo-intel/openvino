@@ -838,6 +838,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/executors/x64/selective_ssm_jit_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/subgraph.cpp
     ${CPU_SRC_DIR}/nodes/executors/x64/subgraph.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/gathermatmul_epilogue.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/gathermatmul_epilogue.hpp
     ${CPU_SRC_DIR}/nodes/kernels/sparse_attn/brgemm_scorer.hpp
     ${CPU_SRC_DIR}/nodes/kernels/sparse_attn/paged_page_table_check.hpp
     ${CPU_SRC_DIR}/nodes/kernels/sparse_attn/paged_qsa_indexer_kernel.cpp
@@ -898,6 +900,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/sparse_pa.h
     ${CPU_SRC_DIR}/nodes/sparse_sdpa.cpp
     ${CPU_SRC_DIR}/nodes/sparse_sdpa.h
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/gather_matmul_fused.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/gather_matmul_fused.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/interaction.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/interaction.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/llm_mlp.cpp
@@ -908,6 +912,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/sparse_attention_with_kv_cache.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/convert_to_interaction.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/convert_to_interaction.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/gather_matmul_fusion.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/gather_matmul_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/mlp_fusion.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/mlp_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/qkv_proj_fusion.cpp

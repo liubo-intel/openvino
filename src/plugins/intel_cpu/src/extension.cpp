@@ -119,6 +119,7 @@
 #    include "transformations/snippets/common/op/store_convert.hpp"
 #endif
 #if defined(OPENVINO_ARCH_X86_64)
+#    include "transformations/cpu_opset/x64/op/gather_matmul_fused.hpp"
 #    include "transformations/cpu_opset/x64/op/interaction.hpp"
 #    include "transformations/cpu_opset/x64/op/llm_mlp.hpp"
 #    include "transformations/cpu_opset/x64/op/qkv_proj.hpp"
@@ -229,6 +230,7 @@ OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({
     std::make_shared<ov::OpExtension<ov::op::internal::PagedSparseAttention>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::NGramHashFunction>>(),
     // clang-format off
+    OP_EXTENSION_X64(std::make_shared<ov::OpExtension<ov::intel_cpu::GatherMatmulFused>>())
     OP_EXTENSION_X64(std::make_shared<ov::OpExtension<ov::intel_cpu::InteractionNode>>())
     OP_EXTENSION_X64(std::make_shared<ov::OpExtension<ov::intel_cpu::LLMMLPNode>>())
     OP_EXTENSION_X64(std::make_shared<ov::OpExtension<ov::intel_cpu::QKVProjectionNode>>())

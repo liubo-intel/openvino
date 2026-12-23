@@ -4,6 +4,7 @@
 
 #include "dnnl_gathermatmul_executor.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,8 +29,10 @@
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "nodes/kernels/gathermatmul_epilogue.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/general_utils.h"
 
@@ -45,7 +48,12 @@ bool GatherMatmulDnnlExecutor::supports(const GatherMatmulConfig& config) {
 GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attrs,
                                                    const MemoryArgs& memory,
                                                    const ExecutorContext::CPtr& context)
-    : m_context(context) {
+    : m_context(context),
+      m_attrs(attrs) {
+    OPENVINO_ASSERT(!(attrs.activation != GatherMatmulActivation::None && attrs.weightedSum),
+                    "GatherMatmul: an activation together with the weighted sum is not supported");
+    const auto& wei_dims = memory.at(ARG_WEI)->getStaticDims();
+    m_N = wei_dims[wei_dims.size() - 2];
     const auto src_precision = memory.at(ARG_SRC)->getDesc().getPrecision();
     m_bf16AmxMode =
         (src_precision == ov::element::bf16 && dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx));
@@ -69,25 +77,40 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
 bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     const auto& srcMem = memory.at(ARG_SRC);
     const auto& srcShape = srcMem->getStaticDims();
+    const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
+    // The GEMM output precision: the fused epilogue reads it and writes dst
+    const auto outPrc = memory.at(ARG_DST)->getDesc().getPrecision();
+    const auto& indexShape = memory.at(ARG_SRC_1)->getStaticDims();
+    const size_t tokens = indexShape[0];
+    const size_t topk = indexShape[1];
     // srcShape is [B, M, K]
     if (Dim{1} == srcShape[1]) {
         // If M is 1, we can skip the temporary buffer and execute GEMV in-place on the src buffer
         m_implType = m_gemvImpl->get_impl_type();
+        if (isFused()) {
+            // The fused epilogue needs the GEMV results of all the slots: one row per slot
+            m_tmpOutputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(outPrc, Shape({topk, m_N}));
+            m_tmpOutputOffset = 0;
+            auto scratchPadDesc =
+                creatorsMap.at(LayoutType::ncsp)
+                    ->createSharedDesc(ov::element::u8, Shape({m_tmpOutputDesc->getCurrentMemSize()}));
+            m_tmpInpBuffer = m_context->getScratchPad()->createScratchPadMem(scratchPadDesc);
+        }
         return true;
     }
     const Dim M = utils::normalizeRowsBucket(srcShape[1]);
-    const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
     const auto srcPrc = srcMem->getDesc().getPrecision();
 
-    const auto& dstMem = memory.at(ARG_DST);
-    const auto& dstShape = dstMem->getStaticDims();
-
     m_tmpInputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(srcPrc, Shape({M, srcShape[2]}));
-    m_tmpOutputDesc =
-        creatorsMap.at(LayoutType::ncsp)->createSharedDesc(dstMem->getDesc().getPrecision(), Shape({M, dstShape[2]}));
+    m_tmpOutputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(outPrc, Shape({M, m_N}));
 
-    const size_t srcSize = rnd_up(m_tmpInputDesc->getCurrentMemSize(), 64);
-    const size_t totalSize = srcSize + m_tmpOutputDesc->getCurrentMemSize();
+    m_tmpOutputOffset = rnd_up(m_tmpInputDesc->getCurrentMemSize(), 64);
+    size_t totalSize = m_tmpOutputOffset + m_tmpOutputDesc->getCurrentMemSize();
+    if (m_attrs.weightedSum) {
+        // The GEMM results are staged as [topk, tokens, N] to be summed in the slot order
+        m_stageOffset = rnd_up(totalSize, 64);
+        totalSize = m_stageOffset + topk * tokens * m_N * outPrc.size();
+    }
     auto scratchPadDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(ov::element::u8, Shape({totalSize}));
     m_tmpInpBuffer = m_context->getScratchPad()->createScratchPadMem(scratchPadDesc);
 
@@ -158,13 +181,16 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
 
         const auto element_size = m_tmpInputDesc->getPrecision().size();
         // The primitive output follows the ARG_DST precision, which may differ from the source (e.g. bf16 -> f32)
-        const auto dst_element_size = m_tmpOutputDesc->getPrecision().size();
+        const auto out_prc = m_tmpOutputDesc->getPrecision();
+        const auto dst_element_size = out_prc.size();
         const auto K_size = m_tmpInputDesc->getShape().getStaticDims()[1];
         const auto M_size = m_tmpInputDesc->getShape().getStaticDims()[0];
-        const auto N_size = dstMem->getStaticDims()[2];
+        const auto N_size = m_N;
+        const bool fused = isFused();
 
         auto* input_ptr = m_tmpInpBuffer->getDataAs<uint8_t>();
-        auto* output_ptr = input_ptr + rnd_up(m_tmpInputDesc->getCurrentMemSize(), 64);
+        auto* output_ptr = input_ptr + m_tmpOutputOffset;
+        auto* stage_ptr = input_ptr + m_stageOffset;
 
         Memory tmpInput(m_context->getEngine(), m_tmpInputDesc, m_tmpInpBuffer->getMemoryBlock());
         Memory tmpOutput(m_context->getEngine(), m_tmpOutputDesc, output_ptr);
@@ -191,12 +217,23 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                 for (size_t m = 0; m < num_valid_rows; ++m) {
                     const auto row_id = gather_idx_map[gather_axis_index * M + m].first;
                     const auto batch_index = gather_idx_map[gather_axis_index * M + m].second;
+                    // Fused: the epilogue below takes the result from the temporary output
                     m_gemvImpl->exec(src_offset(batch_index, row_id),
-                                     dst_offset(batch_index, row_id),
+                                     fused ? tmp_dst_offset(m) : dst_offset(batch_index, row_id),
                                      wei_offset(gather_axis_index),
                                      bias_offset(gather_axis_index),
                                      scale_offset(gather_axis_index),
                                      zp_offset(gather_axis_index));
+                }
+                if (fused) {
+                    for (size_t m = 0; m < num_valid_rows; ++m) {
+                        const auto row_id = gather_idx_map[gather_axis_index * M + m].first;
+                        const auto batch_index = gather_idx_map[gather_axis_index * M + m].second;
+                        auto* row_dst = m_attrs.weightedSum
+                                            ? stage_ptr + (batch_index * M + row_id) * N_size * dst_element_size
+                                            : dst_offset(batch_index, row_id);
+                        activateRow(tmp_dst_offset(m), row_dst, out_prc);
+                    }
                 }
                 continue;
             }
@@ -233,14 +270,32 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                 const auto* src_row = tmp_dst_offset(m);
                 const auto row_id = gather_idx_map[gather_axis_index * M + m].first;
                 const auto batch_index = gather_idx_map[gather_axis_index * M + m].second;
-                auto* dst_row = dst_offset(batch_index, row_id);
-                std::memcpy(dst_row, src_row, N_size * dst_element_size);
+                if (!fused) {
+                    std::memcpy(dst_offset(batch_index, row_id), src_row, N_size * dst_element_size);
+                } else if (m_attrs.weightedSum) {
+                    std::memcpy(stage_ptr + (batch_index * M + row_id) * N_size * dst_element_size,
+                                src_row,
+                                N_size * dst_element_size);
+                } else {
+                    activateRow(src_row, dst_offset(batch_index, row_id), out_prc);
+                }
             });
+        }
+        if (m_attrs.weightedSum) {
+            reduceWeighted(stage_ptr, memory, M, indices_size);
         }
     } else {
         OPENVINO_ASSERT(m_gemvImpl, "GEMV implementation is not created");
 
         constexpr size_t m = 0;
+        const bool fused = isFused();
+        uint8_t* stage_ptr = nullptr;
+        size_t row_bytes = 0;
+        if (fused) {
+            OPENVINO_ASSERT(m_tmpInpBuffer && m_tmpOutputDesc, "Temporary output memory is not created");
+            stage_ptr = m_tmpInpBuffer->getDataAs<uint8_t>() + m_tmpOutputOffset;
+            row_bytes = m_N * m_tmpOutputDesc->getPrecision().size();
+        }
         auto* gather_ids = static_cast<int32_t*>(index_offset(m));
         for (size_t i = 0; i < indices_size; i++) {
             int32_t gather_axis_index = gather_ids[i];
@@ -250,14 +305,75 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                             " for i ",
                             i);
             auto* src = src_offset(i, m);
-            auto* dst = dst_offset(i, m);
+            auto* dst = fused ? static_cast<void*>(stage_ptr + i * row_bytes) : dst_offset(i, m);
             auto* wei = wei_offset(gather_axis_index);
             auto* bias = bias_offset(gather_axis_index);
             auto* scale = scale_offset(gather_axis_index);
             auto* zp = zp_offset(gather_axis_index);
             m_gemvImpl->exec(src, dst, wei, bias, scale, zp);
         }
+        if (m_attrs.weightedSum) {
+            reduceWeighted(stage_ptr, memory, 1, indices_size);
+        } else if (fused) {
+            for (size_t i = 0; i < indices_size; i++) {
+                activateRow(stage_ptr + i * row_bytes, dst_offset(i, m), m_tmpOutputDesc->getPrecision());
+            }
+        }
     }
+}
+
+void GatherMatmulDnnlExecutor::activateRow(const void* src_row, void* dst_row, ov::element::Type prc) const {
+    OPENVINO_ASSERT(m_attrs.activation == GatherMatmulActivation::SwiGLUClamp, "GatherMatmul: unexpected activation");
+    ov::Extensions::Cpu::XARCH::gathermatmul_swiglu(src_row,
+                                                    prc,
+                                                    dst_row,
+                                                    prc,
+                                                    m_N / 2,
+                                                    m_attrs.gateIdx,
+                                                    m_attrs.swishBeta,
+                                                    m_attrs.gateMax,
+                                                    m_attrs.upMin,
+                                                    m_attrs.upMax,
+                                                    m_attrs.upAdd);
+}
+
+void GatherMatmulDnnlExecutor::reduceWeighted(const uint8_t* stage,
+                                              const MemoryArgs& memory,
+                                              size_t tokens,
+                                              size_t topk) const {
+    const auto& dstMem = memory.at(ARG_DST);
+    const auto& routingMem = memory.at(ARG_SRC_5);
+    const auto prc = m_tmpOutputDesc->getPrecision();
+    const auto dst_prc = dstMem->getDesc().getPrecision();
+    const auto routing_prc = routingMem->getDesc().getPrecision();
+    OPENVINO_ASSERT(any_of(routing_prc, ov::element::f32, ov::element::bf16),
+                    "GatherMatmul: unsupported routing weights precision ",
+                    routing_prc);
+    const auto* routing = routingMem->getDataAs<const uint8_t>();
+    auto* dst = dstMem->getDataAs<uint8_t>();
+    const size_t N = m_N;
+
+    // Routing weights are [topk, tokens, 1], dst is [tokens, N]
+    auto weight = [&](size_t slot, size_t token) -> float {
+        const size_t idx = slot * tokens + token;
+        return routing_prc == ov::element::f32
+                   ? reinterpret_cast<const float*>(routing)[idx]
+                   : static_cast<float>(reinterpret_cast<const ov::bfloat16*>(routing)[idx]);
+    };
+
+    constexpr size_t block = 512;
+    const size_t blocks = div_up(N, block);
+    m_context->getCpuParallel()->parallel_for(tokens * blocks, [&](size_t job) {
+        const size_t token = job / blocks;
+        const size_t j0 = (job % blocks) * block;
+        const size_t len = std::min(block, N - j0);
+        float acc[block] = {};
+        for (size_t slot = 0; slot < topk; slot++) {
+            const auto* row = stage + ((slot * tokens + token) * N + j0) * prc.size();
+            ov::Extensions::Cpu::XARCH::gathermatmul_weighted_acc(acc, row, prc, weight(slot, token), len);
+        }
+        ov::Extensions::Cpu::XARCH::gathermatmul_store(acc, dst + (token * N + j0) * dst_prc.size(), dst_prc, len);
+    });
 }
 
 impl_desc_type GatherMatmulDnnlExecutor::implType() const {
