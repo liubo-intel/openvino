@@ -14,16 +14,20 @@
 #include <cpu/x64/cpu_isa_traits.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "cache/multi_cache.h"
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -40,6 +44,7 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "thread_pool_imp.hpp"
 #include "utils/general_utils.h"
+#include "weights_cache.hpp"
 
 namespace ov::intel_cpu::utils {
 
@@ -450,6 +455,235 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
     }
     if (!zp_shape.empty()) {
         result.zp = prepare_decompression_memory(zp_mem, result.impl->get_zp_md(), eng);
+    }
+    return result;
+}
+
+size_t MatMulGemmKey::hash() const {
+    using namespace dnnl::impl;
+    size_t seed = 0;
+    for (auto v : {M, K, N}) {
+        seed = hash_combine(seed, static_cast<size_t>(v));
+    }
+    for (auto dt : {src_dt, wei_dt, dst_dt, bias_dt}) {
+        seed = hash_combine(seed, static_cast<size_t>(dt));
+    }
+    return primitive_hashing::get_vector_hash(seed, scale_shape);
+}
+
+bool MatMulGemmKey::operator==(const MatMulGemmKey& rhs) const {
+    return M == rhs.M && K == rhs.K && N == rhs.N && src_dt == rhs.src_dt && wei_dt == rhs.wei_dt &&
+           dst_dt == rhs.dst_dt && bias_dt == rhs.bias_dt && scale_shape == rhs.scale_shape;
+}
+
+MatMulGemm::MatMulGemm(const dnnl::engine& eng,
+                       const std::shared_ptr<ThreadPool>& thread_pool,
+                       const MatMulGemmKey& key)
+    : m_stream(make_stream(eng, thread_pool)) {
+    using tag = dnnl::memory::format_tag;
+    const auto M = key.M;
+    const auto K = key.K;
+    const auto N = key.N;
+    dnnl::memory::desc src_md({M, K}, key.src_dt, tag::ab);
+    m_wei_md = dnnl::memory::desc({K, N}, key.wei_dt, tag::BA16a64b2a);
+    dnnl::memory::desc dst_md({M, N}, key.dst_dt, tag::ab);
+    dnnl::memory::desc bias_md;
+    if (key.bias_dt != dnnl::memory::data_type::undef) {
+        bias_md = dnnl::memory::desc({1, N}, key.bias_dt, tag::ab);
+    }
+
+    dnnl::primitive_attr attr;
+    // Decompress the integer weights to the bf16 compute type
+    attr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
+    const bool with_scales = !key.scale_shape.empty();
+    if (with_scales) {
+        VectorDims shape = key.scale_shape;
+        if (shape.size() == 1) {
+            shape.push_back(1);
+        }
+        OPENVINO_ASSERT(shape.size() == 2, "Unsupported scale shape ", vec2str(shape));
+        const auto scale_n = static_cast<dnnl::memory::dim>(shape[0]);
+        const auto k_groups = static_cast<dnnl::memory::dim>(shape[1]);
+        constexpr auto f32 = dnnl::memory::data_type::f32;
+        if (k_groups > 1) {
+            OPENVINO_ASSERT(scale_n == N, "Per-K-group scales must be per N as well");
+            attr.set_scales(DNNL_ARG_WEIGHTS, 3, {K / k_groups, 1}, f32);
+        } else {
+            attr.set_scales(DNNL_ARG_WEIGHTS, scale_n > 1 ? 2 : 0, {}, f32);
+        }
+        // {N, K groups} 'ba' is the [K groups, N] row-major tensor matmul expects
+        m_scale_md = dnnl::memory::desc({scale_n, k_groups}, f32, tag::ba);
+    }
+
+    auto pd = dnnl::matmul::primitive_desc(eng, src_md, m_wei_md, bias_md, dst_md, attr);
+    m_impl_name = pd.impl_info_str();
+    m_impl_type = parse_impl_name(m_impl_name);
+    m_prim = dnnl::matmul(pd);
+
+    m_args[DNNL_ARG_SRC] = dnnl::memory(src_md, eng, DNNL_MEMORY_NONE);
+    m_args[DNNL_ARG_WEIGHTS] = dnnl::memory(m_wei_md, eng, DNNL_MEMORY_NONE);
+    m_args[DNNL_ARG_DST] = dnnl::memory(dst_md, eng, DNNL_MEMORY_NONE);
+    if (!bias_md.is_zero()) {
+        m_args[DNNL_ARG_BIAS] = dnnl::memory(bias_md, eng, DNNL_MEMORY_NONE);
+    }
+    if (with_scales) {
+        m_args[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] = dnnl::memory(m_scale_md, eng, DNNL_MEMORY_NONE);
+    }
+}
+
+void MatMulGemm::exec(void* src, void* dst, void* weight, void* bias, void* scale, [[maybe_unused]] void* zp) {
+    m_args[DNNL_ARG_SRC].set_data_handle(src);
+    m_args[DNNL_ARG_DST].set_data_handle(dst);
+    m_args[DNNL_ARG_WEIGHTS].set_data_handle(weight);
+    if (bias) {
+        m_args[DNNL_ARG_BIAS].set_data_handle(bias);
+    }
+    if (scale) {
+        m_args[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS].set_data_handle(scale);
+    }
+    m_prim.execute(m_stream, m_args);
+}
+
+DnnlGemmPtr get_matmul_gemm(const MatMulGemmKey& key, size_t rows, const ExecutorContext::CPtr& context) {
+    MatMulGemmKey k = key;
+    k.M = static_cast<dnnl::memory::dim>(rows);
+    const auto& eng = context->getEngine();
+    const auto thread_pool = context->getThreadPool();
+    auto [gemm, _] = context->getRuntimeCache()->getOrCreate(k, [&eng, &thread_pool](const MatMulGemmKey& kk) {
+        return std::make_shared<MatMulGemm>(eng, thread_pool, kk);
+    });
+    return gemm;
+}
+
+namespace {
+
+// [G, N, K] int4 (LSB-first pairs along K) -> per group BA16a64b2a: [N/64][K/32][16][64] bytes, where each
+// byte keeps the (k, k + 1) pair of one column, so the repack is a byte transpose of 16 x 64 tiles.
+MemoryPtr repack_int4_ba16a64b2a(const MemoryPtr& wei, size_t group_bytes, const ExecutorContext::CPtr& context) {
+    const auto& dims = wei->getStaticDims();
+    const size_t G = dims[0];
+    const size_t N = dims[1];
+    const size_t K = dims[2];
+    const size_t row_bytes = K / 2;
+    const size_t NB = div_up(N, 64);
+    const size_t KB = K / 32;
+    OPENVINO_ASSERT(group_bytes == NB * KB * 16 * 64, "Unexpected BA16a64b2a size");
+
+    auto create = [&]() {
+        auto desc = std::make_shared<CpuBlockedMemoryDesc>(ov::element::u8, Shape(VectorDims{G, group_bytes}));
+        auto out = std::make_shared<Memory>(context->getEngine(), desc);
+        const auto* src = wei->getDataAs<const uint8_t>();
+        auto* dst = out->getDataAs<uint8_t>();
+        context->getCpuParallel()->parallel_for(G * NB, [&](size_t job) {
+            const size_t g = job / NB;
+            const size_t nb = job % NB;
+            const uint8_t* s = src + g * N * row_bytes;
+            uint8_t* d = dst + g * group_bytes + nb * KB * 16 * 64;
+            const size_t n_valid = std::min<size_t>(64, N - nb * 64);
+            for (size_t kb = 0; kb < KB; kb++) {
+                uint8_t* tile = d + kb * 16 * 64;
+                for (size_t nn = 0; nn < 64; nn++) {
+                    if (nn >= n_valid) {
+                        for (size_t kp = 0; kp < 16; kp++) {
+                            tile[kp * 64 + nn] = 0;
+                        }
+                        continue;
+                    }
+                    const uint8_t* srow = s + (nb * 64 + nn) * row_bytes + kb * 16;
+                    for (size_t kp = 0; kp < 16; kp++) {
+                        tile[kp * 64 + nn] = srow[kp];
+                    }
+                }
+            }
+        });
+        return MemoryPtr(out);
+    };
+
+    const auto cache = context->getWeightsCache();
+    if (!cache) {
+        return create();
+    }
+    const auto key = std::string("moe_mm_ba16a64b2a_") + std::to_string(reinterpret_cast<uint64_t>(wei->getData())) +
+                     "_" + std::to_string(G) + "_" + std::to_string(N) + "_" + std::to_string(K);
+    return MemoryPtr(*cache->findOrCreate(key, create));
+}
+
+}  // namespace
+
+PreparedMatMulGemm prepare_matmul_gemm(const MemoryArgs& memory, const ExecutorContext::CPtr& context) {
+    PreparedMatMulGemm result;
+    static const bool enabled = [] {
+        const char* env = std::getenv("OV_CPU_MOE_MATMUL");
+        return env == nullptr || std::string(env) != "0";
+    }();
+    if (!enabled || !dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_bf16)) {
+        return result;
+    }
+    const auto& wei_mem = memory.at(ARG_WEI);
+    const auto src_prc = memory.at(ARG_SRC)->getDesc().getPrecision();
+    const auto wei_prc = wei_mem->getDesc().getPrecision();
+    const auto dst_prc = memory.at(ARG_DST)->getDesc().getPrecision();
+    if (src_prc != ov::element::bf16 || !any_of(wei_prc, ov::element::i4, ov::element::u4) ||
+        !any_of(dst_prc, ov::element::bf16, ov::element::f32)) {
+        return result;
+    }
+    if (memory.count(ARG_SRC_4) && memory.at(ARG_SRC_4) && !memory.at(ARG_SRC_4)->getDesc().empty()) {
+        return result;  // zero points are not handled
+    }
+    const auto& wei_dims = wei_mem->getShape().getStaticDims();
+    const auto wei_desc = wei_mem->getDescWithType<BlockedMemoryDesc>();
+    if (wei_dims.size() != 3 || !wei_desc->hasLayoutType(LayoutType::ncsp)) {
+        return result;
+    }
+    const auto N = static_cast<dnnl::memory::dim>(wei_dims[1]);
+    const auto K = static_cast<dnnl::memory::dim>(wei_dims[2]);
+    if (K % 32 != 0) {
+        return result;
+    }
+    const auto& scales_mem = memory.count(ARG_SRC_3) ? memory.at(ARG_SRC_3) : MemoryPtr{};
+    VectorDims scale_shape = per_group_shape(scales_mem);
+    if (scale_shape.size() == 2 && scale_shape[1] > 1) {
+        const auto group = static_cast<size_t>(K) / scale_shape[1];
+        if (scale_shape[0] != static_cast<size_t>(N) || group % 2 != 0) {
+            return result;
+        }
+    } else if (scale_shape.size() > 2) {
+        return result;
+    }
+
+    const auto bias_md = make_bias_md(N, memory.count(ARG_BIAS) ? memory.at(ARG_BIAS) : MemoryPtr{});
+    result.key = MatMulGemmKey{1,
+                               K,
+                               N,
+                               DnnlExtensionUtils::ElementTypeToDataType(src_prc),
+                               DnnlExtensionUtils::ElementTypeToDataType(wei_prc),
+                               DnnlExtensionUtils::ElementTypeToDataType(dst_prc),
+                               bias_md.is_zero() ? dnnl::memory::data_type::undef : bias_md.get_data_type(),
+                               scale_shape};
+    std::shared_ptr<MatMulGemm> probe;
+    try {
+        // A reference (non brgemm) implementation means the blocked int4 layout is not supported
+        for (size_t rows : {size_t{1}, size_t{16}}) {
+            auto key = result.key;
+            key.M = static_cast<dnnl::memory::dim>(rows);
+            probe = std::make_shared<MatMulGemm>(context->getEngine(), context->getThreadPool(), key);
+            if (probe->get_impl_name().find("brg") == std::string::npos) {
+                return {};
+            }
+        }
+    } catch (const dnnl::error&) {
+        return {};
+    }
+    result.gemv = get_matmul_gemm(result.key, 1, context);
+    if (std::getenv("OV_DIAG_GM_TIME")) {  // DIAG
+        std::fprintf(stderr, "MOE_MATMUL on N=%ld K=%ld\n", static_cast<long>(N), static_cast<long>(K));
+    }
+    const auto group_bytes = std::static_pointer_cast<MatMulGemm>(result.gemv)->get_weights_md().get_size();
+    result.weights = repack_int4_ba16a64b2a(wei_mem, group_bytes, context);
+    if (!scale_shape.empty()) {
+        result.scales = prepare_decompression_memory(scales_mem,
+                                                     std::static_pointer_cast<MatMulGemm>(result.gemv)->get_scale_md(),
+                                                     context->getEngine());
     }
     return result;
 }

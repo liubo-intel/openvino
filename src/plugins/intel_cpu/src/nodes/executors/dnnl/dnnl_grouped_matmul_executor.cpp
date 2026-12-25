@@ -48,6 +48,16 @@ GroupedMatMulDnnlExecutor::GroupedMatMulDnnlExecutor(const GroupedMatMulAttrs& a
     const auto& wei_dims = memory.at(ARG_GMM_WEIGHTS)->getShape().getStaticDims();
     const dnnl::memory::dim K = wei_dims[wei_dims.size() - 1];
 
+    auto mm = utils::prepare_matmul_gemm(memory, context);
+    if (mm.gemv) {
+        m_use_matmul = true;
+        m_matmul_key = mm.key;
+        m_weights_memory = std::move(mm.weights);
+        m_scales_memory = std::move(mm.scales);
+        m_impl_type = mm.gemv->get_impl_type();
+        return;
+    }
+
     auto gemv = utils::prepare_gemv_inner_product(memory,
                                                   context,
                                                   attrs.dynamic_quantization_group_size,
@@ -71,7 +81,10 @@ GroupedMatMulDnnlExecutor::GroupedMatMulDnnlExecutor(const GroupedMatMulAttrs& a
 // inner_product bakes M into the primitive and a group's row count is offsets *data*, which is not valid in
 // prepareParams() (it also doesn't run when only the routing changes): so the primitives are taken from
 // the runtime cache in execute().
-GroupedMatMulDnnlExecutor::InnerProductPtr GroupedMatMulDnnlExecutor::impl_for(Dim rows) {
+GroupedMatMulDnnlExecutor::GemmPtr GroupedMatMulDnnlExecutor::impl_for(Dim rows) {
+    if (m_use_matmul) {
+        return utils::get_matmul_gemm(m_matmul_key, rows, m_context);
+    }
     auto key = m_key_template;
     key.src_md =
         dnnl::memory::desc({static_cast<dnnl::memory::dim>(rows), m_K}, m_src_data_type, dnnl::memory::format_tag::ab);
@@ -133,9 +146,9 @@ void GroupedMatMulDnnlExecutor::execute(const MemoryArgs& memory) {
     // GatherMatmul does with gemmBySize. Chunks below the smallest granularity use a flat array, larger ones a
     // short linear list. Holding the pointers also keeps the primitives alive if the runtime cache evicts them.
     constexpr size_t small_chunks = 16;
-    std::array<InnerProductPtr, small_chunks> small_impls{};
-    std::vector<std::pair<size_t, InnerProductPtr>> large_impls;
-    auto get_impl = [&](size_t chunk) -> const InnerProductPtr& {
+    std::array<GemmPtr, small_chunks> small_impls{};
+    std::vector<std::pair<size_t, GemmPtr>> large_impls;
+    auto get_impl = [&](size_t chunk) -> const GemmPtr& {
         if (chunk < small_chunks) {
             auto& impl = small_impls[chunk];
             if (!impl) {

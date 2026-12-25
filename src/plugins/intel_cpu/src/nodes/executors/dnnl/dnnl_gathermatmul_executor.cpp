@@ -5,12 +5,14 @@
 #include "dnnl_gathermatmul_executor.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -48,8 +50,8 @@ bool GatherMatmulDnnlExecutor::supports(const GatherMatmulConfig& config) {
 GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attrs,
                                                    const MemoryArgs& memory,
                                                    const ExecutorContext::CPtr& context)
-    : m_context(context),
-      m_attrs(attrs) {
+    : m_attrs(attrs),
+      m_context(context) {
     OPENVINO_ASSERT(!(attrs.activation != GatherMatmulActivation::None && attrs.weightedSum),
                     "GatherMatmul: an activation together with the weighted sum is not supported");
     const auto& wei_dims = memory.at(ARG_WEI)->getStaticDims();
@@ -58,16 +60,26 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
     m_bf16AmxMode =
         (src_precision == ov::element::bf16 && dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx));
 
+    auto mm = utils::prepare_matmul_gemm(memory, context);
+    if (mm.gemv) {
+        m_useMatmul = true;
+        m_matmulKey = mm.key;
+        m_weightsMemory = std::move(mm.weights);
+        m_scalesMemory = std::move(mm.scales);
+        m_gemvImpl = std::move(mm.gemv);
+        m_implType = m_gemvImpl->get_impl_type();
+        return;
+    }
+
     auto gemv =
         utils::prepare_gemv_inner_product(memory, context, attrs.dynamicQuantizationGroupSize, {ov::element::u3});
     m_weightsMemory = std::move(gemv.weights);
     m_scalesMemory = std::move(gemv.scales);
     m_zpMemory = std::move(gemv.zp);
-    m_gemvImpl = std::move(gemv.impl);
-
     // The M > 1 GEMMs solve the GEMV problem on the weights layout the GEMV selected (the weights are
     // repacked to it); createGemm() sets the row count.
-    gemv.key.weights_md = m_gemvImpl->get_weights_md();
+    gemv.key.weights_md = gemv.impl->get_weights_md();
+    m_gemvImpl = std::move(gemv.impl);
     m_gemmKey = std::make_shared<const InnerProductKey>(std::move(gemv.key));
 
     // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer): depends on the GEMV primitive created above
@@ -98,8 +110,25 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
         }
         return true;
     }
-    const Dim M = utils::normalizeRowsBucket(srcShape[1]);
     const auto srcPrc = srcMem->getDesc().getPrecision();
+    if (m_useMatmul) {
+        // All the routed rows are gathered into one buffer, each expert's block padded to its GEMM row
+        // count: bound the padding of normalizeRowsBucket (15 per expert, +16 past 512 rows, +224 past 1024)
+        const size_t experts = m_weightsMemory->getStaticDims()[0];
+        const size_t rows = tokens * topk;
+        m_packedRows = rows + 15 * std::min(experts, rows) + 16 * (rows / 512) + 224 * (rows / 1024);
+        m_tmpInputDesc =
+            creatorsMap.at(LayoutType::ncsp)->createSharedDesc(srcPrc, Shape({m_packedRows, srcShape[2]}));
+        m_tmpOutputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(outPrc, Shape({m_packedRows, m_N}));
+        m_tmpOutputOffset = rnd_up(m_tmpInputDesc->getCurrentMemSize(), 64);
+        const size_t totalSize = m_tmpOutputOffset + m_tmpOutputDesc->getCurrentMemSize();
+        auto scratchPadDesc =
+            creatorsMap.at(LayoutType::ncsp)->createSharedDesc(ov::element::u8, Shape({totalSize}));
+        m_tmpInpBuffer = m_context->getScratchPad()->createScratchPadMem(scratchPadDesc);
+        m_implType = impl_desc_type::unknown;
+        return true;
+    }
+    const Dim M = utils::normalizeRowsBucket(srcShape[1]);
 
     m_tmpInputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(srcPrc, Shape({M, srcShape[2]}));
     m_tmpOutputDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(outPrc, Shape({M, m_N}));
@@ -120,7 +149,10 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     return true;
 }
 
-utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows) const {
+utils::DnnlGemmPtr GatherMatmulDnnlExecutor::createGemm(size_t rows) const {
+    if (m_useMatmul) {
+        return utils::get_matmul_gemm(m_matmulKey, rows, m_context);
+    }
     OPENVINO_ASSERT(m_gemmKey, "GEMM key is not initialized");
     InnerProductKey key = *m_gemmKey;
     key.src_md = dnnl::memory::desc({static_cast<dnnl::memory::dim>(rows), key.src_md.get_dims()[1]},
@@ -128,7 +160,7 @@ utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows) const {
                                     dnnl::memory::format_tag::ab);
     const auto& eng = m_context->getEngine();
     const auto threadPool = m_context->getThreadPool();
-    utils::InnerProductPtr gemm;
+    utils::DnnlGemmPtr gemm;
     std::tie(gemm, std::ignore) =
         m_context->getRuntimeCache()->getOrCreate(key, [&eng, &threadPool](const InnerProductKey& k) {
             return std::make_shared<InnerProduct>(eng, threadPool, k);
@@ -137,6 +169,7 @@ utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows) const {
 }
 
 void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
+    m_diagEntry = std::chrono::steady_clock::now();  // DIAG
     const auto& cpu_parallel = m_context->getCpuParallel();
     const auto& srcMem = memory.at(ARG_SRC);
     const auto& biasMem = memory.at(ARG_BIAS);
@@ -175,8 +208,21 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
             }
         }
 
+        // DIAG: OV_DIAG_GM_COUNTS=1 prints the rows per expert of each SwiGLU (gate_up) call
+        static const bool print_counts = std::getenv("OV_DIAG_GM_COUNTS") != nullptr;
+        if (print_counts && m_attrs.activation != GatherMatmulActivation::None) {
+            std::string line = "GM_COUNTS M=" + std::to_string(M) + " :";
+            for (auto c : elements_per_gather_indx) {
+                line += " " + std::to_string(c);
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
         OPENVINO_ASSERT(m_tmpInpBuffer, "Temporary input/output memory is not created");
         OPENVINO_ASSERT(m_tmpInputDesc, "Temporary input memory desc is not created");
+        if (m_useMatmul) {
+            executePacked(memory, gather_idx_map, elements_per_gather_indx, M, indices_size);
+            return;
+        }
         OPENVINO_ASSERT(m_tmpOutputDesc, "Temporary output memory desc is not created");
 
         const auto element_size = m_tmpInputDesc->getPrecision().size();
@@ -200,7 +246,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
 
         // Gather indices with the same rounded row count share one GEMM within this call. The runtime cache
         // keeps the primitives across calls.
-        std::unordered_map<size_t, utils::InnerProductPtr> gemmBySize;
+        std::unordered_map<size_t, utils::DnnlGemmPtr> gemmBySize;
         // On AMX a GEMM is cheap even for a few rows; elsewhere experts with fewer rows run per-row GEMV.
         const size_t min_rows_for_gemm = m_bf16AmxMode ? 1 : 4;
         for (size_t gather_axis_index = 0; gather_axis_index < gather_axis_size; gather_axis_index++) {
@@ -229,10 +275,14 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                     for (size_t m = 0; m < num_valid_rows; ++m) {
                         const auto row_id = gather_idx_map[gather_axis_index * M + m].first;
                         const auto batch_index = gather_idx_map[gather_axis_index * M + m].second;
-                        auto* row_dst = m_attrs.weightedSum
-                                            ? stage_ptr + (batch_index * M + row_id) * N_size * dst_element_size
-                                            : dst_offset(batch_index, row_id);
-                        activateRow(tmp_dst_offset(m), row_dst, out_prc);
+                        // The weighted sum stages the raw GEMV rows; an activation is applied per row
+                        if (m_attrs.weightedSum) {
+                            std::memcpy(stage_ptr + (batch_index * M + row_id) * N_size * dst_element_size,
+                                        tmp_dst_offset(m),
+                                        N_size * dst_element_size);
+                        } else {
+                            activateRow(tmp_dst_offset(m), dst_offset(batch_index, row_id), out_prc);
+                        }
                     }
                 }
                 continue;
@@ -282,7 +332,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
             });
         }
         if (m_attrs.weightedSum) {
-            reduceWeighted(stage_ptr, memory, M, indices_size);
+            reduceWeighted(stageRows(stage_ptr, M * indices_size), memory, M, indices_size);
         }
     } else {
         OPENVINO_ASSERT(m_gemvImpl, "GEMV implementation is not created");
@@ -313,7 +363,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
             m_gemvImpl->exec(src, dst, wei, bias, scale, zp);
         }
         if (m_attrs.weightedSum) {
-            reduceWeighted(stage_ptr, memory, 1, indices_size);
+            reduceWeighted(stageRows(stage_ptr, indices_size), memory, 1, indices_size);
         } else if (fused) {
             for (size_t i = 0; i < indices_size; i++) {
                 activateRow(stage_ptr + i * row_bytes, dst_offset(i, m), m_tmpOutputDesc->getPrecision());
@@ -337,7 +387,126 @@ void GatherMatmulDnnlExecutor::activateRow(const void* src_row, void* dst_row, o
                                                     m_attrs.upAdd);
 }
 
-void GatherMatmulDnnlExecutor::reduceWeighted(const uint8_t* stage,
+std::vector<const uint8_t*> GatherMatmulDnnlExecutor::stageRows(const uint8_t* stage, size_t count) const {
+    const size_t row_bytes = m_N * m_tmpOutputDesc->getPrecision().size();
+    std::vector<const uint8_t*> rows(count);
+    for (size_t i = 0; i < count; i++) {
+        rows[i] = stage + i * row_bytes;
+    }
+    return rows;
+}
+
+void GatherMatmulDnnlExecutor::executePacked(const MemoryArgs& memory,
+                                             const std::vector<std::pair<int32_t, int32_t>>& gather_idx_map,
+                                             const std::vector<int32_t>& counts,
+                                             size_t tokens,
+                                             size_t topk) {
+    const auto& cpu_parallel = m_context->getCpuParallel();
+    auto src_offset = OffsetHelper::createOffsetHelper(memory.at(ARG_SRC));
+    auto dst_offset = OffsetHelper::createOffsetHelper(memory.at(ARG_DST));
+    auto wei_offset = OffsetHelper::createOffsetHelper(m_weightsMemory);
+    auto bias_offset = OffsetHelper::createOffsetHelper(memory.at(ARG_BIAS));
+    auto scale_offset = OffsetHelper::createOffsetHelper(m_scalesMemory);
+    auto zp_offset = OffsetHelper::createOffsetHelper(m_zpMemory);
+
+    const size_t experts = counts.size();
+    const size_t K = m_tmpInputDesc->getShape().getStaticDims()[1];
+    const size_t in_row_bytes = K * m_tmpInputDesc->getPrecision().size();
+    const auto out_prc = m_tmpOutputDesc->getPrecision();
+    const size_t out_row_bytes = m_N * out_prc.size();
+    auto* in_base = m_tmpInpBuffer->getDataAs<uint8_t>();
+    auto* out_base = in_base + m_tmpOutputOffset;
+
+    // Expert e owns packed rows [offs[e], offs[e] + gemm_rows[e]); up to 4 rows run unpadded (non-AMX
+    // decompressing kernel), more are padded by normalizeRowsBucket. Padding rows are never read back.
+    constexpr size_t exact_rows = 4;
+    std::vector<size_t> offs(experts + 1, 0);
+    std::vector<size_t> gemm_rows(experts, 0);
+    for (size_t e = 0; e < experts; e++) {
+        const auto c = static_cast<size_t>(counts[e]);
+        gemm_rows[e] = (c <= exact_rows) ? c : utils::normalizeRowsBucket(c);
+        offs[e + 1] = offs[e] + gemm_rows[e];
+    }
+    OPENVINO_ASSERT(offs[experts] <= m_packedRows, "GatherMatmul: packed rows exceed the scratch buffer");
+
+    // (slot, token) -> packed row, in the expert order
+    struct RowRef {
+        size_t packed;
+        int32_t token;
+        int32_t slot;
+    };
+    std::vector<RowRef> refs;
+    refs.reserve(tokens * topk);
+    for (size_t e = 0; e < experts; e++) {
+        for (size_t m = 0; m < static_cast<size_t>(counts[e]); m++) {
+            const auto& [token, slot] = gather_idx_map[e * tokens + m];
+            refs.push_back({offs[e] + m, token, slot});
+        }
+    }
+
+    // DIAG: OV_DIAG_GM_TIME=1 prints the time split of each call
+    static const bool diag_time = std::getenv("OV_DIAG_GM_TIME") != nullptr;
+    using diag_clk = std::chrono::steady_clock;
+    const auto t0 = diag_clk::now();
+
+    cpu_parallel->parallel_for(refs.size(), [&](size_t i) {
+        const auto& r = refs[i];
+        std::memcpy(in_base + r.packed * in_row_bytes, src_offset(r.slot, r.token), in_row_bytes);
+    });
+    const auto t1 = diag_clk::now();
+
+    std::unordered_map<size_t, utils::DnnlGemmPtr> gemmBySize;
+    for (size_t e = 0; e < experts; e++) {
+        if (gemm_rows[e] == 0) {
+            continue;
+        }
+        auto& gemm = gemmBySize[gemm_rows[e]];
+        if (!gemm) {
+            gemm = createGemm(gemm_rows[e]);
+        }
+        gemm->exec(in_base + offs[e] * in_row_bytes,
+                   out_base + offs[e] * out_row_bytes,
+                   wei_offset(e),
+                   bias_offset(e),
+                   scale_offset(e),
+                   zp_offset(e));
+    }
+    const auto t2 = diag_clk::now();
+
+    if (m_attrs.weightedSum) {
+        std::vector<const uint8_t*> rows(tokens * topk);
+        for (const auto& r : refs) {
+            rows[r.slot * tokens + r.token] = out_base + r.packed * out_row_bytes;
+        }
+        reduceWeighted(rows, memory, tokens, topk);
+    } else {
+        const bool activate = isFused();
+        cpu_parallel->parallel_for(refs.size(), [&](size_t i) {
+            const auto& r = refs[i];
+            const auto* row = out_base + r.packed * out_row_bytes;
+            if (activate) {
+                activateRow(row, dst_offset(r.slot, r.token), out_prc);
+            } else {
+                std::memcpy(dst_offset(r.slot, r.token), row, out_row_bytes);
+            }
+        });
+    }
+    if (diag_time) {
+        const auto t3 = diag_clk::now();
+        auto us = [](auto a, auto b) {
+            return std::chrono::duration<double, std::micro>(b - a).count();
+        };
+        std::fprintf(stderr,
+                     "GM_TIME N=%zu pre=%.1f gather=%.1f gemm=%.1f epilogue=%.1f us\n",
+                     m_N,
+                     us(m_diagEntry, t0),
+                     us(t0, t1),
+                     us(t1, t2),
+                     us(t2, t3));
+    }
+}
+
+void GatherMatmulDnnlExecutor::reduceWeighted(const std::vector<const uint8_t*>& rows,
                                               const MemoryArgs& memory,
                                               size_t tokens,
                                               size_t topk) const {
@@ -369,7 +538,7 @@ void GatherMatmulDnnlExecutor::reduceWeighted(const uint8_t* stage,
         const size_t len = std::min(block, N - j0);
         float acc[block] = {};
         for (size_t slot = 0; slot < topk; slot++) {
-            const auto* row = stage + ((slot * tokens + token) * N + j0) * prc.size();
+            const auto* row = rows[slot * tokens + token] + j0 * prc.size();
             ov::Extensions::Cpu::XARCH::gathermatmul_weighted_acc(acc, row, prc, weight(slot, token), len);
         }
         ov::Extensions::Cpu::XARCH::gathermatmul_store(acc, dst + (token * N + j0) * dst_prc.size(), dst_prc, len);

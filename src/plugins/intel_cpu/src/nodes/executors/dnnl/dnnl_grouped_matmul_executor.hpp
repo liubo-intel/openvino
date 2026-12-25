@@ -29,11 +29,11 @@ public:
     [[nodiscard]] impl_desc_type implType() const override;
 
 private:
-    using InnerProductPtr = utils::InnerProductPtr;
+    using GemmPtr = utils::DnnlGemmPtr;
 
     // The inner_product for a group of `rows` rows, taken from the runtime cache and created on
     // first use. See the comment on the definition for why this happens during execute().
-    InnerProductPtr impl_for(Dim rows);
+    GemmPtr impl_for(Dim rows);
 
     ExecutorContext::CPtr m_context;
 
@@ -42,6 +42,9 @@ private:
     MemoryPtr m_zp_memory;
 
     utils::InnerProductKey m_key_template;
+    // oneDNN matmul over VNNI-2 packed int4 weights instead of inner_product (see prepare_matmul_gemm)
+    bool m_use_matmul = false;
+    utils::MatMulGemmKey m_matmul_key;
     dnnl::memory::data_type m_src_data_type = dnnl::memory::data_type::undef;
     dnnl::memory::dim m_K = 0;
 

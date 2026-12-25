@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <unordered_map>
@@ -23,6 +24,17 @@
 #include "thread_pool_imp.hpp"
 
 namespace ov::intel_cpu::utils {
+
+// A GEMM with detached memory handles, re-executed against arbitrary src / weights / dst pointers:
+// dst[M, N] = src[M, K] x decompress(weight)^T + bias. Implemented by InnerProduct and MatMulGemm.
+class DnnlGemm {
+public:
+    virtual ~DnnlGemm() = default;
+    virtual void exec(void* src, void* dst, void* weight, void* bias, void* scale, void* zp) = 0;
+    [[nodiscard]] virtual impl_desc_type get_impl_type() const = 0;
+};
+
+using DnnlGemmPtr = std::shared_ptr<DnnlGemm>;
 
 // Key identifying a single oneDNN inner_product primitive: the (M, K) source, the (N, K) weights,
 // the destination data type, the optional bias and the decompression scale / zero point shapes.
@@ -44,7 +56,7 @@ struct InnerProductKey {
 // A single oneDNN inner_product with detached memory handles, so it can be re-executed against
 // arbitrary src / weights / dst pointers. Used by the executors that loop a matmul over a batch of
 // independent weight matrices (GatherMatmul, GroupedMatMul).
-class InnerProduct {
+class InnerProduct : public DnnlGemm {
 public:
     InnerProduct() = delete;
 
@@ -54,13 +66,13 @@ public:
 
     InnerProduct(const dnnl::engine& eng, const std::shared_ptr<ThreadPool>& thread_pool, const InnerProductKey& key);
 
-    ~InnerProduct() = default;
+    ~InnerProduct() override = default;
 
     InnerProduct& operator=(const InnerProduct&) = delete;
 
     InnerProduct& operator=(InnerProduct&&) = delete;
 
-    void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr);
+    void exec(void* src, void* dst, void* weight, void* bias, void* scale, void* zp) override;
 
     [[nodiscard]] dnnl::memory::desc get_weights_md() const {
         return m_wei_md;
@@ -71,7 +83,7 @@ public:
     [[nodiscard]] dnnl::memory::desc get_zp_md() const {
         return m_zp_md;
     }
-    [[nodiscard]] impl_desc_type get_impl_type() const {
+    [[nodiscard]] impl_desc_type get_impl_type() const override {
         return m_impl_type;
     }
 
@@ -176,6 +188,70 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
                                             const ExecutorContext::CPtr& context,
                                             uint64_t dq_group_size,
                                             const std::vector<ov::element::Type>& eligible_weights);
+
+// Key of a MatMulGemm: src [M, K] x weights [K, N] in the VNNI-2 blocked layout (BA16a64b2a), with
+// per-group (or per-N / common) f32 weight scales and an optional [1, N] bias.
+struct MatMulGemmKey {
+    dnnl::memory::dim M = 0;
+    dnnl::memory::dim K = 0;
+    dnnl::memory::dim N = 0;
+    dnnl::memory::data_type src_dt = dnnl::memory::data_type::undef;
+    dnnl::memory::data_type wei_dt = dnnl::memory::data_type::undef;
+    dnnl::memory::data_type dst_dt = dnnl::memory::data_type::undef;
+    dnnl::memory::data_type bias_dt = dnnl::memory::data_type::undef;
+    // Per-group scale shape {N or 1, K groups}, as for InnerProductKey
+    VectorDims scale_shape;
+
+    [[nodiscard]] size_t hash() const;
+    bool operator==(const MatMulGemmKey& rhs) const;
+};
+
+// oneDNN matmul over int4 weights pre-packed to BA16a64b2a (decompressed to bf16 in the kernel). The
+// scales use the inner_product layout ({N, K groups} 'ba'), so prepare_decompression_memory() applies.
+class MatMulGemm : public DnnlGemm {
+public:
+    MatMulGemm(const dnnl::engine& eng, const std::shared_ptr<ThreadPool>& thread_pool, const MatMulGemmKey& key);
+
+    void exec(void* src, void* dst, void* weight, void* bias, void* scale, void* zp) override;
+
+    [[nodiscard]] impl_desc_type get_impl_type() const override {
+        return m_impl_type;
+    }
+    [[nodiscard]] const dnnl::memory::desc& get_weights_md() const {
+        return m_wei_md;
+    }
+    [[nodiscard]] const dnnl::memory::desc& get_scale_md() const {
+        return m_scale_md;
+    }
+    [[nodiscard]] const std::string& get_impl_name() const {
+        return m_impl_name;
+    }
+
+private:
+    dnnl::stream m_stream;
+    dnnl::primitive m_prim;
+    dnnl::memory::desc m_wei_md;
+    dnnl::memory::desc m_scale_md;
+    std::unordered_map<int, dnnl::memory> m_args;
+    impl_desc_type m_impl_type = impl_desc_type::unknown;
+    std::string m_impl_name;
+};
+
+// Result of prepare_matmul_gemm(). `gemv` is null if the matmul path does not apply.
+struct PreparedMatMulGemm {
+    DnnlGemmPtr gemv;
+    MatMulGemmKey key;
+    MemoryPtr weights;
+    MemoryPtr scales;
+};
+
+// Matmul counterpart of prepare_gemv_inner_product() for bf16 x int4 (i4 / u4, no zero point) weights on
+// AVX512 BF16: repacks [G, N, K] weights once to the per-group BA16a64b2a layout and prepares the scales.
+// Disabled with OV_CPU_MOE_MATMUL=0.
+PreparedMatMulGemm prepare_matmul_gemm(const MemoryArgs& memory, const ExecutorContext::CPtr& context);
+
+// The MatMulGemm for `rows` source rows, from the runtime cache
+DnnlGemmPtr get_matmul_gemm(const MatMulGemmKey& key, size_t rows, const ExecutorContext::CPtr& context);
 
 // Single source of truth for the types the oneDNN inner-product based executors (GatherMatmul, GroupedMatMul)
 // accept on x64. Used by the nodes, supports_inner_product() and the executors' type mappings.
